@@ -162,15 +162,28 @@ app.post('/api/generations', async (req, res) => {
     if (seed !== undefined) input.seed = seed;
     if (starting_frame) input.starting_frame = starting_frame;
     if (prompt_mode) input.prompt_mode = prompt_mode;
-    const r = await fetch(`${REACTOR_BASE}/generations`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${REACTOR_KEY}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({ model: 'reactor/fast-pan2', input }),
-    });
-    const text = await r.text();
+    // 429 quota rejections are explicit (nothing started) → honor retry-after and retry.
+    // Burst allowance is ~3 back-to-back creates, so fan-out must stagger (see app.js).
+    let r, text;
+    for (let attempt = 0; attempt < 9; attempt++) {
+      r = await fetch(`${REACTOR_BASE}/generations`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${REACTOR_KEY}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ model: 'reactor/fast-pan2', input }),
+      });
+      text = await r.text();
+      if (r.status !== 429 || !/quota|rate|too many/i.test(text)) break;
+      let wait = 2;
+      try {
+        const b = JSON.parse(text);
+        if (b.retry_after_seconds) wait = Number(b.retry_after_seconds) || 2;
+      } catch { /* keep default */ }
+      console.log(`[create] 429 quota (attempt ${attempt + 1}), waiting ${wait}s`);
+      await new Promise((res) => setTimeout(res, wait * 1000 + 400));
+    }
     // Log the id immediately; never auto-retry a failed create (it may have started).
     console.log(`[create] HTTP ${r.status} ${text.slice(0, 200)}`);
     if (r.status !== 202 && r.status !== 200 && r.status !== 201) {

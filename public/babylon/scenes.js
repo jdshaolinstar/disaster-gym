@@ -125,7 +125,7 @@
     const s = new BABYLON.Scene(engine);
     s.clearColor = new BABYLON.Color4(0.62, 0.72, 0.82, 1.0);
     const camera = new BABYLON.ArcRotateCamera('cam',
-      (params.cam * Math.PI) / 180, 1.12, 15, new BABYLON.Vector3(0, 1.6, 0), s);
+      (params.cam * Math.PI) / 180, 1.22, 18, new BABYLON.Vector3(0, 2.2, 0), s);
     camera.attachControl(canvas, true);
     const hemi = new BABYLON.HemisphericLight('hemi', new BABYLON.Vector3(0, 1, 0), s);
     hemi.intensity = 0.85;

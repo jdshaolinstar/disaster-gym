@@ -361,10 +361,14 @@ async function runEpisode() {
       for (let k = 0; k < s.k; k++) {
         for (const seed of s.seeds) jobs.push({ k, seed });
       }
-      const ids = await Promise.all(jobs.map((j) =>
-        submitClip({ prompt: branchPrompts[j.k], seconds: s.secs, seed: j.seed, starting_frame: startB, prompt_mode: promptMode })
-          .then((id) => ({ ...j, id }))
-      ));
+      // Staggered submits: Reactor allows ~3 back-to-back creates, then 429s.
+      // Polling stays fully parallel — only the creates are spaced out.
+      const ids = [];
+      for (const j of jobs) {
+        const id = await submitClip({ prompt: branchPrompts[j.k], seconds: s.secs, seed: j.seed, starting_frame: startB, prompt_mode: promptMode });
+        ids.push({ ...j, id });
+        await sleep(700);
+      }
       const clips = await Promise.all(ids.map(async (j) => ({ ...j, rec: await pollClip(j.id) })));
 
       // Score per (action, seed); mean across seeds.
