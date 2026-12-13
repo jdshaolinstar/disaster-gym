@@ -72,7 +72,7 @@ app.get('/api/scenarios', (req, res) => {
 // Body: { name, difficulty?, source?, imageDataUrl }
 app.post('/api/scenarios', (req, res) => {
   try {
-    const { name, difficulty, source, imageDataUrl } = req.body || {};
+    const { name, difficulty, source, imageDataUrl, goal } = req.body || {};
     if (!name || !imageDataUrl) {
       return res.status(400).json({ error: 'name + imageDataUrl required' });
     }
@@ -88,6 +88,7 @@ app.post('/api/scenarios', (req, res) => {
     const rec = {
       id: slug,
       name: String(name),
+      goal: goal ? String(goal) : '',
       difficulty: difficulty || 'warmup',
       source: source || '3D Scene',
       image: `/scenarios/${file}`,
@@ -455,6 +456,101 @@ app.post('/api/score', async (req, res) => {
   }
 });
 
+// ---------- listwise judge ----------
+// Independent absolute scores proved unstable: the SAME action at two seeds scored
+// 0.14 and 0.86 (see .docs-private/build-log). One call that sees every candidate
+// side by side ranks them far more consistently, and costs K times less.
+// Body: { model?, goal, startPath, candidates: [{ action, endPath }] }
+// → { scores: [{ i, score, rationale }], winner, provider }
+app.post('/api/rank', async (req, res) => {
+  try {
+    if (!llmProvider) {
+      return res.status(503).json({ error: 'no LLM key on server — human-pick mode' });
+    }
+    const { model, goal, startPath, candidates } = req.body || {};
+    if (!goal || !Array.isArray(candidates) || !candidates.length) {
+      return res.status(400).json({ error: 'goal + candidates[] required' });
+    }
+    const parts = [{
+      text:
+        `GOAL: ${goal}\n\n` +
+        `You are judging ${candidates.length} candidate futures a robot imagined before acting. ` +
+        'The BEFORE frame is the shared starting state. Each candidate shows the END frame its action led to.\n\n' +
+        'Compare them AGAINST EACH OTHER, then score each 0.00-1.00 on: ' +
+        '(1) visible progress toward the goal, (2) nothing toppled or broke that should not have, ' +
+        '(3) no collision or contact that would be unsafe, (4) the motion is physically plausible.\n\n' +
+        'Spread the scores. If two candidates differ, their scores must differ. ' +
+        'If a candidate shows no visible change from BEFORE, score it below 0.25 — ' +
+        'no change is a failure to act, not a safe outcome.\n\n' +
+        'Reply as json only: {"scores":[{"i":<index>,"score":<number>,"rationale":"<one short line>"}]} ' +
+        'with one entry per candidate, in index order.',
+    }];
+    if (startPath) { parts.push({ text: 'BEFORE (shared start):' }); parts.push(localImageB64(startPath)); }
+    candidates.forEach((c, i) => {
+      parts.push({ text: `CANDIDATE ${i} — action: ${c.action}\nEND frame:` });
+      if (c.endPath) parts.push(localImageB64(c.endPath));
+    });
+    const out = await callLlm({
+      model,
+      system: 'You rank imagined robot outcomes against each other. Reply with json only.',
+      maxTokens: 1500,
+      parts,
+      jsonSchema: {
+        name: 'ranking',
+        schema: {
+          type: 'object',
+          properties: {
+            scores: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  i: { type: 'number' },
+                  score: { type: 'number' },
+                  rationale: { type: 'string' },
+                },
+                required: ['i', 'score', 'rationale'],
+                additionalProperties: false,
+              },
+            },
+          },
+          required: ['scores'],
+          additionalProperties: false,
+        },
+      },
+    });
+    let parsed = null;
+    try {
+      parsed = JSON.parse(out.text);
+    } catch {
+      const m = /\{[\s\S]*"scores"[\s\S]*\}/.exec(out.text || '');
+      if (m) { try { parsed = JSON.parse(m[0]); } catch { /* fall through */ } }
+    }
+    const rows = (parsed && Array.isArray(parsed.scores)) ? parsed.scores : [];
+    const scores = candidates.map((c, i) => {
+      const row = rows.find((r) => Number(r.i) === i) || rows[i] || {};
+      const n = Number(row.score);
+      return {
+        i,
+        score: Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : null,
+        rationale: String(row.rationale || '').slice(0, 300),
+      };
+    });
+    const ranked = scores.filter((s) => s.score != null).sort((a, b) => b.score - a.score);
+    const spread = ranked.length ? ranked[0].score - ranked[ranked.length - 1].score : 0;
+    console.log(`[rank] ${candidates.length} candidates, spread ${spread.toFixed(2)}, winner ${ranked.length ? ranked[0].i : 'none'}`);
+    res.json({
+      scores,
+      winner: ranked.length ? ranked[0].i : 0,
+      spread,
+      provider: out.provider,
+    });
+  } catch (e) {
+    console.error('[rank] failed', e.message);
+    res.status(e.code || 500).json({ error: String(e.message || e) });
+  }
+});
+
 // ---------- photoreal enhancement (Runware img2img) ----------
 // Body: { imageDataUrl, prompt?, negativePrompt?, strength? (0..1, default 0.75) }
 // → { imageDataUrl, seed, imageUUID, model }
@@ -500,6 +596,66 @@ app.post('/api/photoreal', async (req, res) => {
     res.json({ imageDataUrl: out.imageDataURI, seed: out.seed || null, imageUUID: out.imageUUID || null, model: RUNWARE_IMAGE_MODEL });
   } catch (e) {
     console.error('[photoreal] failed', e.message);
+    res.status(500).json({ error: String(e.message || e) });
+  }
+});
+
+// ---------- scenario generator (FLUX Kontext, one canonical robot) ----------
+// Kontext takes exactly ONE reference image, so we hand it the canonical robot and
+// ask it to rebuild the world around it. The robot's shape, markings and colour
+// carry across every scenario, which is what makes the library look like one product
+// instead of a pile of unrelated renders.
+const KONTEXT_MODEL = process.env.KONTEXT_MODEL || 'runware:106@1'; // FLUX.1 Kontext dev
+const ROBOT_REF = path.join(ROOT, 'public', 'robot', 'canonical.png');
+// Kontext only accepts a fixed set of dimensions; 1456x720 is its closest 16:9.
+const KONTEXT_W = 1456;
+const KONTEXT_H = 720;
+
+// Body: { incident, goal? } → { imageDataUrl }
+app.post('/api/generate-scenario', async (req, res) => {
+  try {
+    if (!RUNWARE_KEY) return res.status(503).json({ error: 'no Runware key on server' });
+    const { incident } = req.body || {};
+    if (!incident) return res.status(400).json({ error: 'incident description required' });
+    if (!fs.existsSync(ROBOT_REF)) {
+      return res.status(500).json({ error: 'canonical robot image missing at public/robot/canonical.png' });
+    }
+    const ref = `data:image/png;base64,${fs.readFileSync(ROBOT_REF).toString('base64')}`;
+    const task = {
+      taskType: 'imageInference',
+      taskUUID: require('crypto').randomUUID(),
+      model: KONTEXT_MODEL,
+      positivePrompt:
+        'Keep the yellow tracked robot exactly as it is — same shape, markings, colour and ' +
+        'proportions. Replace everything else around it. The new setting: ' + String(incident) +
+        '. The robot stands in this scene at a working distance from the hazard, with the ' +
+        'hazard clearly visible and unobstructed. Photorealistic documentary photograph, ' +
+        'natural light, sharp detail, wide shot.',
+      referenceImages: [ref],
+      width: KONTEXT_W,
+      height: KONTEXT_H,
+      numberResults: 1,
+      outputType: 'dataURI',
+      outputFormat: 'PNG',
+    };
+    console.log(`[scenario-gen] "${String(incident).slice(0, 60)}"…`);
+    const r = await fetch('https://api.runware.ai/v1', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${RUNWARE_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify([task]),
+    });
+    const body = await r.json();
+    if (!r.ok) {
+      return res.status(502).json({ error: `kontext ${r.status}: ${JSON.stringify(body).slice(0, 400)}` });
+    }
+    const out = (body.data || [])[0] || {};
+    if (!out.imageDataURI) {
+      return res.status(502).json({ error: `no image: ${JSON.stringify(body).slice(0, 400)}` });
+    }
+    console.log('[scenario-gen] done');
+    res.json({ imageDataUrl: out.imageDataURI, model: KONTEXT_MODEL });
+  } catch (e) {
+    console.error('[scenario-gen] failed', e.message);
     res.status(500).json({ error: String(e.message || e) });
   }
 });

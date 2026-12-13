@@ -3,72 +3,127 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Disaster Gym — rehearse the recovery</title>
+<title>Disaster Gym — rehearse the recovery before the robot moves</title>
 <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
 <header>
-  <div class="brand">DISASTER GYM</div>
-  <div class="tag">rehearse the recovery before the robot moves</div>
+  <div class="mark"></div>
+  <div class="brandblock">
+    <div class="brand">DISASTER GYM</div>
+    <div class="tag">rehearse the recovery before the robot moves</div>
+  </div>
   <div class="spacer"></div>
   <div id="health" class="health">checking…</div>
-  <a class="btn ghost" href="/babylon/">3D scenes</a>
+  <a class="btn ghost" href="/babylon/">3D rig</a>
 </header>
 
 <main>
   <!-- A. Scenario Library -->
   <section id="library-view">
-    <h2>Scenario library</h2>
-    <p class="hint">Pick an incident to rehearse, upload your own, or pre-render one in the
-    <a href="/babylon/">3D rig</a>.</p>
+    <div class="lede">
+      <h1>Incident library</h1>
+      <p>Every scenario is a starting state and a goal. The agent imagines several ways
+         forward, scores them against each other, and only then commits to one.</p>
+    </div>
     <div id="scenario-grid" class="grid"></div>
+
+    <div class="gen">
+      <div class="genhead">
+        <img src="/robot/canonical.png" alt="" class="robotchip">
+        <div>
+          <b>Author a new incident</b>
+          <span>Describe any hazard. The same robot is dropped into it, so every scenario
+                in the library is the one fleet.</span>
+        </div>
+      </div>
+      <div class="genrow">
+        <input id="gen-incident" placeholder="e.g. a propane tanker on its side at a highway junction, valve leaking">
+        <input id="gen-goal" placeholder="Objective (optional)">
+        <button id="gen-btn" class="btn primary">Generate</button>
+      </div>
+      <div id="gen-status" class="status"></div>
+      <div id="gen-preview" hidden>
+        <img id="gen-img" alt="">
+        <div class="genactions">
+          <input id="gen-name" placeholder="Scenario name">
+          <button id="gen-save" class="btn">Add to library</button>
+          <button id="gen-retry" class="btn ghost">Try again</button>
+        </div>
+      </div>
+    </div>
+
     <div class="upload-row">
-      <label class="btn">Upload your own incident
+      <label class="btn">＋ Upload a real incident photo
         <input id="upload-input" type="file" accept="image/png,image/jpeg" hidden>
       </label>
       <input id="upload-name" placeholder="Scenario name" value="Field photo">
+      <span class="hint">or build a parametric one in the <a href="/babylon/">3D rig</a></span>
     </div>
   </section>
 
   <!-- B. Episode view -->
   <section id="episode-view" hidden>
     <button id="back-btn" class="btn ghost">← library</button>
+
     <div class="episode-head">
-      <img id="ep-thumb" alt="scenario">
-      <div>
-        <h2 id="ep-title">Scenario</h2>
+      <img id="ep-thumb" alt="">
+      <div class="episode-headtext">
+        <h1 id="ep-title">Scenario</h1>
         <div id="ep-meta" class="meta"></div>
+        <label class="goal-label">OBJECTIVE
+          <input id="goal-input" value="Make progress safely.">
+        </label>
+      </div>
+      <div class="runbox">
+        <button id="run-btn" class="btn primary">▶ Run episode</button>
+        <button id="export-btn" class="btn">⬇ Export</button>
       </div>
     </div>
 
-    <label class="goal-label">GOAL
-      <input id="goal-input" value="Isolate the live conductor without collapsing the pole">
-    </label>
+    <details class="advanced">
+      <summary>Simulation parameters</summary>
+      <div class="controls">
+        <label title="Candidate actions imagined per step">Futures per step
+          <input id="set-k" type="number" value="5" min="2" max="6"></label>
+        <label title="Rehearsal seeds. Each action is imagined once per seed.">Rehearsal seeds
+          <input id="set-seeds" value="11,22" size="8"></label>
+        <label title="Execution seed, never used in rehearsal.">Held-out seed
+          <input id="set-heldout" type="number" value="99" min="0"></label>
+        <label>Steps <input id="set-steps" type="number" value="3" min="1" max="5"></label>
+        <label>Clip secs <input id="set-secs" type="number" value="5" min="5" max="20" step="1"></label>
+        <label class="check"><input id="set-ab" type="checkbox" checked> A/B lanes</label>
+        <label class="check" title="Freeze one caption, vary only the events array, submit raw at a fixed seed.">
+          <input id="set-raw" type="checkbox" checked> raw-freeze</label>
+        <label class="model">LLM model <input id="set-model" placeholder="(server default)"></label>
+      </div>
+    </details>
 
-    <div class="controls">
-      <label>K <input id="set-k" type="number" value="4" min="2" max="6"></label>
-      <label>Seeds <input id="set-seeds" value="11,22" size="8"></label>
-      <label>Held-out <input id="set-heldout" type="number" value="99" min="0"></label>
-      <label>Steps <input id="set-steps" type="number" value="3" min="1" max="5"></label>
-      <label>Secs <input id="set-secs" type="number" value="5" min="5" max="20" step="1"></label>
-      <label class="check"><input id="set-ab" type="checkbox" checked> A/B lanes</label>
-      <label class="check" title="Freeze one caption, vary only events, submit raw at same seed. Needs LLM key.">
-        <input id="set-raw" type="checkbox" checked> raw-freeze
-      </label>
-      <label class="model">LLM model <input id="set-model" placeholder="(server default)"></label>
-      <button id="run-btn" class="btn primary">▶ Run</button>
-      <button id="export-btn" class="btn">⬇ Export</button>
-    </div>
     <div id="judge-note" class="note" hidden></div>
     <div id="status" class="status">idle</div>
 
+    <div id="verdict" class="verdict" hidden>
+      <div class="vmain"><span id="verdict-head"></span></div>
+      <div id="verdict-sub" class="vsub"></div>
+    </div>
+
     <div class="lane" id="lane-a">
-      <div class="lane-head">LANE A · no rehearsal <span id="score-a" class="score"></span></div>
+      <div class="lane-head">
+        <span class="lane-name">LANE A</span>
+        <span class="lane-desc">acts immediately · no rehearsal</span>
+        <span id="score-a" class="score"></span>
+      </div>
       <div id="strip-a" class="strip"></div>
     </div>
-    <div class="lane" id="lane-b">
-      <div class="lane-head">LANE B · rehearsed <span id="score-b" class="score"></span></div>
+
+    <div class="lane rehearsed" id="lane-b">
+      <div class="lane-head">
+        <span class="lane-name">LANE B</span>
+        <span class="lane-desc">rehearses every option first</span>
+        <span id="score-b" class="score"></span>
+      </div>
       <div id="strip-b" class="strip"></div>
+      <div class="fanlabel">Futures imagined before committing — rejected ones stay visible</div>
       <div id="fan-b" class="fan"></div>
     </div>
 

@@ -7,3 +7,5 @@ public/scenarios/
 !public/scenarios/.gitkeep
 *.mp4
 .DS_Store
+*.log
+servesession*

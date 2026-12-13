@@ -56,9 +56,10 @@ async function reloadScenarios() {
   for (const s of state.scenarios) {
     const card = document.createElement('div');
     card.className = 'card';
-    card.innerHTML = `<img src="${s.image}" alt=""><div class="cap"><b></b>` +
+    card.innerHTML = `<img src="${s.image}" alt=""><div class="cap"><b></b><i class="goal"></i>` +
       `<span class="badge">${s.source}</span><span class="badge">${s.difficulty}</span></div>`;
     card.querySelector('b').textContent = s.name;
+    card.querySelector('i.goal').textContent = s.goal || '';
     card.onclick = () => selectScenario(s);
     grid.appendChild(card);
   }
@@ -71,10 +72,14 @@ function selectScenario(s) {
   $('#ep-thumb').src = s.image;
   $('#ep-title').textContent = s.name;
   $('#ep-meta').textContent = `${s.source} · ${s.difficulty}`;
+  // Each scenario carries its own goal. Without this the pole goal was being
+  // run against the warehouse scene, which made every branch score as noise.
+  if (s.goal) $('#goal-input').value = s.goal;
   $('#strip-a').innerHTML = '';
   $('#strip-b').innerHTML = '';
   $('#fan-b').innerHTML = '';
   $('#branch-detail').hidden = true;
+  const vb = $('#verdict'); if (vb) vb.hidden = true;
   $('#score-a').textContent = '';
   $('#score-b').textContent = '';
   setStatus('idle');
@@ -99,6 +104,61 @@ async function uploadIncident(e) {
   if (rec.error) return alert('upload failed: ' + rec.error);
   await reloadScenarios();
   e.target.value = '';
+}
+
+
+// ---------- scenario generator ----------
+// One canonical robot, any world. Kontext keeps the robot and rebuilds the scene,
+// so every library entry reads as the same fleet in a different incident.
+let genLast = null;
+
+async function generateScenario() {
+  const incident = $('#gen-incident').value.trim();
+  if (!incident) return;
+  const btn = $('#gen-btn');
+  btn.disabled = true;
+  $('#gen-status').textContent = 'authoring incident… (~20s)';
+  $('#gen-preview').hidden = true;
+  try {
+    const out = await (await fetch('/api/generate-scenario', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ incident }),
+    })).json();
+    if (out.error) throw new Error(out.error);
+    genLast = out.imageDataUrl;
+    $('#gen-img').src = genLast;
+    if (!$('#gen-name').value.trim()) {
+      $('#gen-name').value = incident.split(/[,.]/)[0].slice(0, 48);
+    }
+    $('#gen-preview').hidden = false;
+    $('#gen-status').textContent = 'generated — add it to the library, or try again for a different take.';
+  } catch (e) {
+    $('#gen-status').textContent = 'failed: ' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function saveGenerated() {
+  if (!genLast) return;
+  const name = $('#gen-name').value.trim() || 'Generated incident';
+  const goal = $('#gen-goal').value.trim();
+  const rec = await (await fetch('/api/scenarios', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name, goal, difficulty: 'authored', source: 'Generated', imageDataUrl: genLast,
+    }),
+  })).json();
+  if (rec.error) { $('#gen-status').textContent = 'save failed: ' + rec.error; return; }
+  genLast = null;
+  $('#gen-preview').hidden = true;
+  $('#gen-incident').value = '';
+  $('#gen-goal').value = '';
+  $('#gen-name').value = '';
+  $('#gen-status').textContent = 'added to library.';
+  await reloadScenarios();
 }
 
 // ---------- Reactor helpers ----------
@@ -264,6 +324,18 @@ async function mutateCaptionEvents(baseCaption, goal, actions) {
   });
 }
 
+// Listwise: one call sees every candidate for this seed and ranks them against
+// each other. Replaces K independent absolute scores, which were unstable.
+async function rankBranches(goal, startPath, candidates) {
+  const out = await (await fetch('/api/rank', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: llmModel(), goal, startPath, candidates }),
+  })).json();
+  if (out.error) throw new Error('rank: ' + out.error);
+  return out; // { scores:[{i,score,rationale}], winner, spread }
+}
+
 async function scoreClip(goal, action, startPath, endPath) {
   const out = await (await fetch('/api/score', {
     method: 'POST',
@@ -383,6 +455,7 @@ async function runEpisode() {
     $('#strip-b').innerHTML = '';
     $('#fan-b').innerHTML = '';
     $('#branch-detail').hidden = true;
+    $('#verdict').hidden = true;
 
     // S0 shared start image → one upload, reused by both lanes at step 0.
     setStatus('uploading start frame…');
@@ -432,30 +505,44 @@ async function runEpisode() {
       }
       const clips = await Promise.all(ids.map(async (j) => ({ ...j, rec: await pollClip(j.id) })));
 
-      // Score per (action, seed); mean across seeds.
+      // Build per-action groups (one entry per seed).
       for (let k = 0; k < s.k; k++) {
         const group = clips.filter((c) => c.k === k).map((c) => ({
           seed: c.seed, id: c.id, cache: c.rec.cache, clip: c.rec.clip,
           action: actions[k], score: null, rationale: null,
         }));
         group.action = actions[k];
-        if (state.health && state.health.llm) {
-          setStatus(`step ${n + 1}: scoring action ${k + 1}/${s.k}…`);
-          for (const g of group) {
-            try {
-              const sc = await scoreClip(goal, actions[k], startPathB, g.cache.lastFrame);
-              g.score = sc.score;
-              g.rationale = sc.rationale;
-            } catch (e) {
-              g.rationale = 'score failed: ' + e.message;
-            }
-          }
-          const scored = group.filter((g) => g.score != null);
-          group.mean = scored.length ? scored.reduce((a, g) => a + g.score, 0) / scored.length : null;
-        } else {
-          group.mean = null;
-        }
+        group.mean = null;
         stepRec.branches.push(group);
+      }
+      // Judge listwise, once per seed: every action is compared against its
+      // siblings in the same call. Then average each action across seeds, so a
+      // branch that only wins on one lucky noise draw does not survive.
+      if (state.health && state.health.llm) {
+        stepRec.spreads = [];
+        for (const seed of s.seeds) {
+          setStatus(`step ${n + 1}: ranking ${s.k} futures at seed ${seed}…`);
+          const cands = stepRec.branches.map((g) => {
+            const e = g.find((x) => x.seed === seed) || g[0];
+            return { action: g.action, endPath: e && e.cache ? e.cache.lastFrame : null };
+          });
+          try {
+            const r = await rankBranches(goal, startPathB, cands);
+            stepRec.spreads.push(r.spread);
+            r.scores.forEach((row) => {
+              const entry = stepRec.branches[row.i] &&
+                (stepRec.branches[row.i].find((x) => x.seed === seed) || stepRec.branches[row.i][0]);
+              if (entry) { entry.score = row.score; entry.rationale = row.rationale; }
+            });
+          } catch (e) {
+            console.warn('rank failed at seed', seed, e.message);
+            setStatus(`step ${n + 1}: ranking failed at seed ${seed} (${e.message})`);
+          }
+        }
+        for (const g of stepRec.branches) {
+          const sc = g.filter((x) => x.score != null);
+          g.mean = sc.length ? sc.reduce((a, x) => a + x.score, 0) / sc.length : null;
+        }
       }
       const scored = stepRec.branches.map((b, i) => ({ i, mean: b.mean })).filter((x) => x.mean != null);
       stepRec.winner = state.forcedWinner != null
@@ -477,8 +564,13 @@ async function runEpisode() {
       ]);
       const [recA, recB] = await Promise.all([pollClip(idA), pollClip(idB)]);
       stepRec.execA = { actionIdx: aIdx, id: idA, cache: recA.cache, clip: recA.clip };
+      // An agent that does not rehearse picks uniformly at random, so 1 in K steps
+      // it lands on the same action B reasoned its way to. That is a real property
+      // of the baseline, not a bug — label it instead of silently showing a tie.
+      stepRec.matched = (aIdx === stepRec.winner);
       stepRec.execB = { actionIdx: stepRec.winner, id: idB, cache: recB.cache, clip: recB.clip };
-      if (s.ab) renderStep('A', n, recA, `s${n + 1} · action ${aIdx + 1} (random)`);
+      if (s.ab) renderStep('A', n, recA, `s${n + 1} · action ${aIdx + 1}` +
+        (stepRec.matched ? ' · same as B (lucky)' : ' · unrehearsed'));
       renderStep('B', n, recB, `s${n + 1} · action ${stepRec.winner + 1} ✓`);
 
       // Chain: executed last frames become next start states (separate worlds).
@@ -494,20 +586,27 @@ async function runEpisode() {
       // Running scoreboard (executed outcomes).
       if (state.health && state.health.llm) {
         try {
-          const [sa, sb] = await Promise.all([
-            scoreClip(goal, actions[aIdx], ep.steps.length > 1 ? ep.steps[n - 1].execA.cache.lastFrame : state.selected.image, recA.cache.lastFrame),
-            scoreClip(goal, actions[stepRec.winner], ep.steps.length > 1 ? ep.steps[n - 1].execB.cache.lastFrame : state.selected.image, recB.cache.lastFrame),
+          // Judge the two executed outcomes against each other, in one call, from
+          // the shared start of this step — same reason the branch judge is listwise.
+          const prevStart = n > 0 ? ep.steps[n - 1].execB.cache.lastFrame : state.selected.image;
+          const r = await rankBranches(goal, prevStart, [
+            { action: actions[aIdx], endPath: recA.cache.lastFrame },
+            { action: actions[stepRec.winner], endPath: recB.cache.lastFrame },
           ]);
-          stepRec.execA.score = sa.score;
-          stepRec.execB.score = sb.score;
+          stepRec.execA.score = r.scores[0] ? r.scores[0].score : null;
+          stepRec.execB.score = r.scores[1] ? r.scores[1].score : null;
+          stepRec.execA.rationale = r.scores[0] ? r.scores[0].rationale : null;
+          stepRec.execB.rationale = r.scores[1] ? r.scores[1].rationale : null;
           const ma = mean(ep.steps.map((x) => x.execA.score));
           const mb = mean(ep.steps.map((x) => x.execB.score));
           $('#score-a').textContent = ma == null ? '' : ma.toFixed(2);
           $('#score-b').textContent = mb == null ? '' : mb.toFixed(2);
+          renderVerdict(ep);
         } catch (e) { console.warn('exec scoring failed', e.message); }
       }
     }
     ep.finished = new Date().toISOString();
+    renderVerdict(ep);
     const epid = await uploadEpisode();
     setStatus(`done: ${ep.steps.length} steps${epid ? ` (saved as ${epid})` : ''}. Rejected branches stay on screen — they are the evidence.`);
   } catch (e) {
@@ -522,6 +621,49 @@ async function runEpisode() {
 function mean(xs) {
   const v = xs.filter((x) => x != null);
   return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
+}
+
+// The numbers alone never read as a result. Say what happened in words.
+function renderVerdict(ep) {
+  const box = $('#verdict');
+  if (!ep || !ep.steps.length) { box.hidden = true; return; }
+  const ma = mean(ep.steps.map((x) => x.execA && x.execA.score));
+  const mb = mean(ep.steps.map((x) => x.execB && x.execB.score));
+  if (ma == null || mb == null) {
+    box.hidden = false;
+    box.className = 'verdict';
+    $('#verdict-head').textContent = `${ep.steps.length} steps executed · no judge available`;
+    $('#verdict-sub').textContent =
+      'Running in human-pick mode — add an LLM key to score outcomes automatically.';
+    return;
+  }
+  const wins = ep.steps.filter((x) => x.execB && x.execA && x.execB.score > x.execA.score).length;
+  const matched = ep.steps.filter((x) => x.matched).length;
+  const delta = mb - ma;
+  const spread = mean((ep.steps.flatMap((x) => x.spreads || [])));
+  box.hidden = false;
+  box.className = 'verdict ' + (delta > 0.02 ? 'win' : delta < -0.02 ? 'lose' : '');
+  if (matched === ep.steps.length) {
+    box.className = 'verdict';
+    $('#verdict-head').textContent =
+      `No contrast this episode — Lane A drew Lane B's action on all ${ep.steps.length} steps`;
+  } else {
+    const verb = delta > 0.02 ? 'outperformed' : delta < -0.02 ? 'underperformed' : 'tied with';
+    $('#verdict-head').textContent =
+      `Rehearsing ${verb} acting immediately — ${mb.toFixed(2)} vs ${ma.toFixed(2)} ` +
+      `(${wins}/${ep.steps.length} steps won)`;
+  }
+  $('#verdict-sub').textContent =
+    `Both lanes executed at held-out seed ${ep.settings.heldout}, never used in rehearsal, ` +
+    `so neither lane is replaying a clip it was scored on. ` +
+    `Lane B chose from ${ep.settings.k} imagined futures per step` +
+    (spread != null ? `; mean judge spread ${spread.toFixed(2)}.` : '.') +
+    (matched
+      ? ` Lane A drew the same action as Lane B on ${matched} of ${ep.steps.length} steps — ` +
+        `an agent picking blind from ${ep.settings.k} options lands on the reasoned one ` +
+        `about 1 time in ${ep.settings.k}, and those steps are identical by construction.`
+      : '') +
+    (ep.steps.length < 3 ? ' Short episode — treat as an anecdote, not a measurement.' : '');
 }
 
 async function uploadEpisode() {
@@ -550,4 +692,11 @@ async function exportEpisode() {
   setStatus(`episode exported${id ? ` + saved server-side as ${id}` : ''}. Videos live under /cache/<id>/output.mp4.`);
 }
 
-document.addEventListener('DOMContentLoaded', boot);
+document.addEventListener('DOMContentLoaded', () => {
+  boot();
+  const g = $('#gen-btn'); if (g) g.onclick = generateScenario;
+  const sv = $('#gen-save'); if (sv) sv.onclick = saveGenerated;
+  const rt = $('#gen-retry'); if (rt) rt.onclick = generateScenario;
+  const gi = $('#gen-incident');
+  if (gi) gi.addEventListener('keydown', (e) => { if (e.key === 'Enter') generateScenario(); });
+});
