@@ -467,10 +467,17 @@ app.post('/api/rank', async (req, res) => {
     if (!llmProvider) {
       return res.status(503).json({ error: 'no LLM key on server — human-pick mode' });
     }
-    const { model, goal, startPath, candidates } = req.body || {};
+    const { model, goal, startPath, candidates, repeats } = req.body || {};
     if (!goal || !Array.isArray(candidates) || !candidates.length) {
       return res.status(400).json({ error: 'goal + candidates[] required' });
     }
+    // Measured: a single ranking call is NOT stable. Repeating the identical call
+    // 5x on the same clips gave action 3 scores of 0.25-0.98 (sd 0.28) and picked
+    // 3 different winners. Clearly-good and clearly-bad candidates were stable
+    // (sd 0.05-0.13); the ambiguous middle was close to noise. So vote: run the
+    // ranking R times, average per candidate, and report how often the winner
+    // agreed. Low agreement is a real signal that there is no clear best action.
+    const R = Math.max(1, Math.min(5, Number(repeats) || 1));
     const parts = [{
       text:
         `GOAL: ${goal}\n\n` +
@@ -490,7 +497,7 @@ app.post('/api/rank', async (req, res) => {
       parts.push({ text: `CANDIDATE ${i} — action: ${c.action}\nEND frame:` });
       if (c.endPath) parts.push(localImageB64(c.endPath));
     });
-    const out = await callLlm({
+    const askOnce = () => callLlm({
       model,
       system: 'You rank imagined robot outcomes against each other. Reply with json only.',
       maxTokens: 1500,
@@ -519,32 +526,64 @@ app.post('/api/rank', async (req, res) => {
         },
       },
     });
-    let parsed = null;
-    try {
-      parsed = JSON.parse(out.text);
-    } catch {
-      const m = /\{[\s\S]*"scores"[\s\S]*\}/.exec(out.text || '');
-      if (m) { try { parsed = JSON.parse(m[0]); } catch { /* fall through */ } }
+
+    function parseRows(text) {
+      let parsed = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        const m = /\{[\s\S]*"scores"[\s\S]*\}/.exec(text || '');
+        if (m) { try { parsed = JSON.parse(m[0]); } catch { /* fall through */ } }
+      }
+      return (parsed && Array.isArray(parsed.scores)) ? parsed.scores : [];
     }
-    const rows = (parsed && Array.isArray(parsed.scores)) ? parsed.scores : [];
+
+    const votes = [];          // one score array per repeat
+    const rationales = [];     // first non-empty rationale per candidate
+    let provider = null;
+    for (let r = 0; r < R; r++) {
+      const out = await askOnce();
+      provider = out.provider;
+      const rows = parseRows(out.text);
+      const vote = candidates.map((c, i) => {
+        const row = rows.find((x) => Number(x.i) === i) || rows[i] || {};
+        const n = Number(row.score);
+        if (!rationales[i] && row.rationale) rationales[i] = String(row.rationale).slice(0, 300);
+        return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : null;
+      });
+      votes.push(vote);
+    }
+
+    const winnersPerVote = votes.map((v) => {
+      let best = -1, bi = null;
+      v.forEach((x, i) => { if (x != null && x > best) { best = x; bi = i; } });
+      return bi;
+    }).filter((x) => x != null);
+
     const scores = candidates.map((c, i) => {
-      const row = rows.find((r) => Number(r.i) === i) || rows[i] || {};
-      const n = Number(row.score);
-      return {
-        i,
-        score: Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : null,
-        rationale: String(row.rationale || '').slice(0, 300),
-      };
+      const vals = votes.map((v) => v[i]).filter((x) => x != null);
+      const mean = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+      const sd = vals.length > 1
+        ? Math.sqrt(vals.reduce((a, b) => a + (b - mean) ** 2, 0) / vals.length)
+        : 0;
+      return { i, score: mean, sd, votes: vals, rationale: rationales[i] || '' };
     });
+
     const ranked = scores.filter((s) => s.score != null).sort((a, b) => b.score - a.score);
+    const winner = ranked.length ? ranked[0].i : 0;
     const spread = ranked.length ? ranked[0].score - ranked[ranked.length - 1].score : 0;
-    console.log(`[rank] ${candidates.length} candidates, spread ${spread.toFixed(2)}, winner ${ranked.length ? ranked[0].i : 'none'}`);
-    res.json({
-      scores,
-      winner: ranked.length ? ranked[0].i : 0,
-      spread,
-      provider: out.provider,
-    });
+    // How often the repeated calls independently chose the eventual winner.
+    // Meaningless with a single vote — one call always agrees with itself.
+    const agreement = (R > 1 && winnersPerVote.length)
+      ? winnersPerVote.filter((w) => w === winner).length / winnersPerVote.length
+      : null;
+    // Is the runner-up inside the judge's own noise band? Then there is no clear best.
+    const margin = ranked.length > 1 ? ranked[0].score - ranked[1].score : null;
+    const decisive = margin == null ? true : margin > (ranked[0].sd + ranked[1].sd) / 2;
+    console.log(`[rank] ${candidates.length} candidates x${R}, spread ${spread.toFixed(2)}, ` +
+      `winner ${winner}, agreement ${agreement == null ? 'n/a' : (agreement * 100).toFixed(0) + '%'}` +
+      `, ${decisive ? 'decisive' : 'INSIDE NOISE BAND'}`);
+    res.json({ scores, winner, spread, agreement, margin, decisive, repeats: R, provider });
   } catch (e) {
     console.error('[rank] failed', e.message);
     res.status(e.code || 500).json({ error: String(e.message || e) });

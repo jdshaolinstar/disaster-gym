@@ -326,11 +326,11 @@ async function mutateCaptionEvents(baseCaption, goal, actions) {
 
 // Listwise: one call sees every candidate for this seed and ranks them against
 // each other. Replaces K independent absolute scores, which were unstable.
-async function rankBranches(goal, startPath, candidates) {
+async function rankBranches(goal, startPath, candidates, repeats) {
   const out = await (await fetch('/api/rank', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: llmModel(), goal, startPath, candidates }),
+    body: JSON.stringify({ model: llmModel(), goal, startPath, candidates, repeats }),
   })).json();
   if (out.error) throw new Error('rank: ' + out.error);
   return out; // { scores:[{i,score,rationale}], winner, spread }
@@ -363,6 +363,7 @@ function settings() {
     secs: Math.max(5, Math.min(20, parseInt($('#set-secs').value, 10) || 5)),
     ab: $('#set-ab').checked,
     rawFreeze: $('#set-raw').checked && !$('#set-raw').disabled,
+    votes: Math.max(1, Math.min(5, parseInt($('#set-votes').value, 10) || 3)),
   };
 }
 
@@ -527,12 +528,14 @@ async function runEpisode() {
             return { action: g.action, endPath: e && e.cache ? e.cache.lastFrame : null };
           });
           try {
-            const r = await rankBranches(goal, startPathB, cands);
+            const r = await rankBranches(goal, startPathB, cands, s.votes);
             stepRec.spreads.push(r.spread);
+            (stepRec.agreements = stepRec.agreements || []).push(r.agreement);
+            (stepRec.decisive = stepRec.decisive || []).push(r.decisive);
             r.scores.forEach((row) => {
               const entry = stepRec.branches[row.i] &&
                 (stepRec.branches[row.i].find((x) => x.seed === seed) || stepRec.branches[row.i][0]);
-              if (entry) { entry.score = row.score; entry.rationale = row.rationale; }
+              if (entry) { entry.score = row.score; entry.rationale = row.rationale; entry.sd = row.sd; }
             });
           } catch (e) {
             console.warn('rank failed at seed', seed, e.message);
@@ -592,7 +595,8 @@ async function runEpisode() {
           const r = await rankBranches(goal, prevStart, [
             { action: actions[aIdx], endPath: recA.cache.lastFrame },
             { action: actions[stepRec.winner], endPath: recB.cache.lastFrame },
-          ]);
+          ], s.votes);
+          stepRec.execDecisive = r.decisive;
           stepRec.execA.score = r.scores[0] ? r.scores[0].score : null;
           stepRec.execB.score = r.scores[1] ? r.scores[1].score : null;
           stepRec.execA.rationale = r.scores[0] ? r.scores[0].rationale : null;
@@ -641,6 +645,8 @@ function renderVerdict(ep) {
   const matched = ep.steps.filter((x) => x.matched).length;
   const delta = mb - ma;
   const spread = mean((ep.steps.flatMap((x) => x.spreads || [])));
+  const agree = mean((ep.steps.flatMap((x) => x.agreements || [])));
+  const shaky = ep.steps.flatMap((x) => x.decisive || []).filter((d) => d === false).length;
   box.hidden = false;
   box.className = 'verdict ' + (delta > 0.02 ? 'win' : delta < -0.02 ? 'lose' : '');
   if (matched === ep.steps.length) {
@@ -662,6 +668,14 @@ function renderVerdict(ep) {
       ? ` Lane A drew the same action as Lane B on ${matched} of ${ep.steps.length} steps — ` +
         `an agent picking blind from ${ep.settings.k} options lands on the reasoned one ` +
         `about 1 time in ${ep.settings.k}, and those steps are identical by construction.`
+      : '') +
+    (agree != null
+      ? ` Each ranking was voted ${ep.settings.votes}x: the repeats independently picked the ` +
+        `same winner ${(agree * 100).toFixed(0)}% of the time.`
+      : '') +
+    (shaky
+      ? ` ${shaky} ranking${shaky > 1 ? 's' : ''} had the runner-up inside the judge's own ` +
+        `noise band — on those steps there was no clear best action.`
       : '') +
     (ep.steps.length < 3 ? ' Short episode — treat as an anecdote, not a measurement.' : '');
 }

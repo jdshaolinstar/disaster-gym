@@ -91,6 +91,7 @@
         <label title="Execution seed, never used in rehearsal.">Held-out seed
           <input id="set-heldout" type="number" value="99" min="0"></label>
         <label>Steps <input id="set-steps" type="number" value="3" min="1" max="5"></label>
+        <label title="Repeat each ranking call and average. The judge is not stable on one call.">Judge votes <input id="set-votes" type="number" value="3" min="1" max="5"></label>
         <label>Clip secs <input id="set-secs" type="number" value="5" min="5" max="20" step="1"></label>
         <label class="check"><input id="set-ab" type="checkbox" checked> A/B lanes</label>
         <label class="check" title="Freeze one caption, vary only the events array, submit raw at a fixed seed.">
