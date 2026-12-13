@@ -289,9 +289,9 @@ app.get('/api/generations/:id', async (req, res) => {
 });
 
 // ---------- LLM proxy (provider-agnostic client contract) ----------
-// Body: { model?, system?, maxTokens?, parts: [{text?} | {imageBase64?, mime?}] }
-// → { text, provider, model }
-async function callLlm({ model, system, maxTokens, parts }) {
+// Body: { model?, system?, maxTokens?, parts: [{text?} | {imageBase64?, mime?}], jsonSchema?: {name, schema} }
+// → { text, provider, model }. jsonSchema (object-rooted) becomes response_format on OpenAI-compat providers.
+async function callLlm({ model, system, maxTokens, parts, jsonSchema }) {
   const useModel = model || defaultModel;
   if (!useModel) throw Object.assign(new Error('no model (set LLM_MODEL or pass model)'), { code: 400 });
   if (!llmProvider) throw Object.assign(new Error('no LLM key on server — human-pick mode'), { code: 503 });
@@ -335,17 +335,27 @@ async function callLlm({ model, system, maxTokens, parts }) {
     const key = llmProvider === 'runware' ? RUNWARE_KEY : OPENAI_KEY;
     const url = `${base}/chat/completions`;
     const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
+    const send = (tokenParam, withSchema) => {
+      const payload = { model: useModel, messages, [tokenParam]: maxTokens || 2000 };
+      if (withSchema && jsonSchema) {
+        payload.response_format = {
+          type: 'json_schema',
+          json_schema: { name: jsonSchema.name || 'out', schema: jsonSchema.schema },
+        };
+      }
+      return fetch(url, { method: 'POST', headers, body: JSON.stringify(payload) });
+    };
     // Newer models want max_completion_tokens, older ones max_tokens. Try both.
-    let r = await fetch(url, {
-      method: 'POST', headers,
-      body: JSON.stringify({ model: useModel, messages, max_completion_tokens: maxTokens || 2000 }),
-    });
+    // If response_format itself is rejected, degrade once to unconstrained.
+    let r = await send('max_completion_tokens', true);
     let body = await r.json();
     if (!r.ok && /max_completion_tokens|max_tokens/.test(JSON.stringify(body))) {
-      r = await fetch(url, {
-        method: 'POST', headers,
-        body: JSON.stringify({ model: useModel, messages, max_tokens: maxTokens || 2000 }),
-      });
+      r = await send('max_tokens', true);
+      body = await r.json();
+    }
+    if (!r.ok && jsonSchema && /response_format/.test(JSON.stringify(body))) {
+      console.log('[llm] response_format rejected, degrading to unconstrained');
+      r = await send('max_completion_tokens', false);
       body = await r.json();
     }
     if (!r.ok) throw Object.assign(new Error(`${llmProvider} ${r.status}: ${JSON.stringify(body).slice(0, 500)}`), { code: 502 });
@@ -400,11 +410,32 @@ app.post('/api/score', async (req, res) => {
     ];
     if (startPath) { parts.push({ text: 'BEFORE:' }); parts.push(localImageB64(startPath)); }
     if (endPath) { parts.push({ text: 'AFTER:' }); parts.push(localImageB64(endPath)); }
-    const out = await callLlm({ model, system: 'You score robot action outcomes. Reply JSON only.', maxTokens: 500, parts });
+    const out = await callLlm({
+      model,
+      system: 'You score robot action outcomes. Reply with json only.',
+      maxTokens: 500,
+      parts,
+      jsonSchema: {
+        name: 'score',
+        schema: {
+          type: 'object',
+          properties: { score: { type: 'number' }, rationale: { type: 'string' } },
+          required: ['score', 'rationale'],
+          additionalProperties: false,
+        },
+      },
+    });
     const raw = out.text || '';
-    const m = /\{[\s\S]*"score"[\s\S]*\}/.exec(raw);
-    if (!m) return res.json({ score: null, rationale: raw.slice(0, 300), provider: out.provider });
-    const parsed = JSON.parse(m[0]);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      const m = /\{[\s\S]*"score"[\s\S]*\}/.exec(raw);
+      if (m) { try { parsed = JSON.parse(m[0]); } catch { /* fall through */ } }
+    }
+    if (!parsed || typeof parsed.score !== 'number') {
+      return res.json({ score: null, rationale: raw.slice(0, 300), provider: out.provider });
+    }
     res.json({ score: Math.max(0, Math.min(1, Number(parsed.score))), rationale: String(parsed.rationale || '').slice(0, 300), provider: out.provider });
   } catch (e) {
     console.error('[score] failed', e.message);

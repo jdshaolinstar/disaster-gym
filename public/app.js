@@ -164,7 +164,7 @@ async function proposeActions(goal, k, sceneHint) {
   const sys = 'You propose distinct robot actions for a world-model simulation. ' +
     'Rules: one continuous take, one actor, one action, one fixed camera, ending in a clear result. ' +
     'No cuts, no location changes, no sound. 5 seconds = one or two beats. ' +
-    'Reply as a JSON array of strings only, no other text.';
+    'Reply with json only, exactly {"actions": ["...", ...]} with one sentence per string.';
   const out = await (await fetch('/api/llm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -173,29 +173,50 @@ async function proposeActions(goal, k, sceneHint) {
       system: sys,
       maxTokens: 1500,
       parts: [{ text: `GOAL: ${goal}\nSCENE: ${sceneHint}\nPropose ${k} plausible, DISTINCT next actions, each one sentence. Do NOT rank them.` }],
+      jsonSchema: {
+        name: 'actions',
+        schema: {
+          type: 'object',
+          properties: { actions: { type: 'array', items: { type: 'string' } } },
+          required: ['actions'],
+          additionalProperties: false,
+        },
+      },
     }),
   })).json();
   if (out.error) throw new Error('propose: ' + out.error);
-  const arr = parseJsonArray(out.text, 'propose');
+  const arr = parseJsonPayload(out.text, 'actions', 'propose');
   if (!Array.isArray(arr) || arr.length < k) throw new Error(`proposer returned ${Array.isArray(arr) ? arr.length : 'non-array'}, need ${k}. Hit Run again.`);
   return arr.slice(0, k).map(String);
 }
 
-function parseJsonArray(text, what) {
+function parseJsonPayload(text, key, what) {
+  // Constrained path returns {"<key>": [...]}; accept a bare array too (fallback providers).
   const clean = stripFences(text);
-  try {
-    return JSON.parse(clean);
-  } catch (e1) {
-    // Fallback: extract the outermost [...] span (drops commentary around it).
-    const s = clean.indexOf('[');
-    const e = clean.lastIndexOf(']');
-    if (s >= 0 && e > s) {
-      try { return JSON.parse(clean.slice(s, e + 1)); } catch { /* fall through */ }
-    }
-    console.error(`[${what}] unparseable LLM output:`, clean.slice(0, 1500));
-    throw new Error(`${what}: LLM returned malformed JSON (len ${clean.length}, ` +
-      `tail …${clean.slice(-160)}). Just hit Run again.`);
+  const spans = [];
+  const bs = clean.indexOf('[');
+  const be = clean.lastIndexOf(']');
+  if (bs >= 0 && be > bs) spans.push(clean.slice(bs, be + 1));
+  const os = clean.indexOf('{');
+  const oe = clean.lastIndexOf('}');
+  if (os >= 0 && oe > os) spans.push(clean.slice(os, oe + 1));
+  for (const span of [clean, ...spans]) {
+    try {
+      const v = JSON.parse(span);
+      if (Array.isArray(v)) return v;
+      if (v && Array.isArray(v[key])) return v[key];
+      if (v && key === 'variants' && Array.isArray(v.events)) return [v.events];
+    } catch { /* try next span */ }
   }
+  console.error(`[${what}] unparseable LLM output:`, clean.slice(0, 1500));
+  throw new Error(`${what}: LLM returned malformed JSON (len ${clean.length}, ` +
+    `tail …${clean.slice(-160)}). Just hit Run again.`);
+}
+
+function parseJsonArray(text, what) {
+  const v = parseJsonPayload(text, '__array__', what);
+  if (!Array.isArray(v)) throw new Error(`${what}: expected a JSON array. Hit Run again.`);
+  return v;
 }
 
 async function mutateCaptionEvents(baseCaption, goal, actions) {
@@ -208,9 +229,8 @@ async function mutateCaptionEvents(baseCaption, goal, actions) {
   }
   const sys = 'You edit PAN2 raw captions. I give you a BASE caption and K actions. ' +
     'For EACH action, output ONLY the replacement value of the caption events array. ' +
-    'Output format: one single COMPACT JSON array with K elements in action order; ' +
-    'each element is the events array for that action (or {"events": [...]}). ' +
-    'Reply with ONLY that JSON: no markdown, no commentary, no other keys.';
+    'Reply with json only, exactly {"variants": [...]} with K elements in action order; ' +
+    'each element is the events array for that action (a json array of event objects).';
   const out = await (await fetch('/api/llm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -218,11 +238,20 @@ async function mutateCaptionEvents(baseCaption, goal, actions) {
       model: llmModel(),
       system: sys,
       maxTokens: 12000,
-      parts: [{ text: `GOAL: ${goal}\nBASE CAPTION:\n${JSON.stringify(baseCaption)}\nACTIONS:\n${actions.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nReturn the K events arrays now.` }],
+      parts: [{ text: `GOAL: ${goal}\nBASE CAPTION:\n${JSON.stringify(baseCaption)}\nACTIONS:\n${actions.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nReturn {"variants": [...]} now.` }],
+      jsonSchema: {
+        name: 'variants',
+        schema: {
+          type: 'object',
+          properties: { variants: { type: 'array', items: { type: 'array', items: {} } } },
+          required: ['variants'],
+          additionalProperties: false,
+        },
+      },
     }),
   })).json();
   if (out.error) throw new Error('mutate: ' + out.error);
-  const arr = parseJsonArray(out.text, 'mutate');
+  const arr = parseJsonPayload(out.text, 'variants', 'mutate');
   if (!Array.isArray(arr) || arr.length < actions.length) {
     throw new Error(`mutate: got ${Array.isArray(arr) ? arr.length : 'non-array'} variants, need ${actions.length}. Hit Run again.`);
   }
