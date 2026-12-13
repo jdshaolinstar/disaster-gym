@@ -234,8 +234,12 @@ async function proposeActions(goal, k, sceneHint) {
     '- NEVER use fine or abstract motions that look like nothing on camera: tighten, ' +
     're-seat, adjust, secure, inspect, assess, monitor, stabilise in place, check.\n' +
     '- Name the specific visible object the arm touches.\n' +
-    '- If the object is not already within the arm\'s reach, the action MUST begin with the ' +
-    'robot driving over to it, then acting.\n' +
+    '- The robot STAYS WHERE IT IS and works with its manipulator arm. Do not propose ' +
+    'driving, approaching or repositioning the robot.\n' +
+    '- Act on SMALL or THIN objects the arm can move: a cable, a conduit line, a wire, a ' +
+    'hose, a loose panel, a piece of debris. Never ask the robot to right, shove, lift or ' +
+    're-pose a large heavy structure such as a rack, a pole or a vehicle — those render as ' +
+    'the structure flickering into a different shape rather than moving.\n' +
     '- One actor, one continuous take, fixed camera, ending in a clear visible result. ' +
     'No cuts, no location changes, no sound.\n' +
     'Reply with json only, exactly {"actions": ["...", ...]}, one sentence per string.';
