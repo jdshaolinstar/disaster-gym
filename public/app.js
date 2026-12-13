@@ -221,10 +221,24 @@ async function proposeActions(goal, k, sceneHint) {
       `A robot gripper nudges the main hazard gently to test stability before committing to a full grasp. The camera holds steady. Goal context: ${goal}`,
     ].slice(0, k);
   }
-  const sys = 'You propose distinct robot actions for a world-model simulation. ' +
-    'Rules: one continuous take, one actor, one action, one fixed camera, ending in a clear result. ' +
-    'No cuts, no location changes, no sound. 5 seconds = one or two beats. ' +
-    'Reply with json only, exactly {"actions": ["...", ...]} with one sentence per string.';
+  // Measured: PAN 2 renders nothing when the action is not visually depictable.
+  // Branches asking the robot to "adjust the connectors" or "re-seat the frame"
+  // produced clips where the camera drifted and the robot never engaged — the
+  // same empty output we got from untextured scenes, for a different reason.
+  // Gross, large-amplitude motion on a named visible object is what it can show.
+  const sys = 'You propose distinct robot actions for a world-model simulation that renders ' +
+    'them as 5 seconds of video from a fixed camera.\n' +
+    'EVERY action must be VISUALLY OBVIOUS from across the room:\n' +
+    '- Use gross, large-amplitude motion: drive forward, reach out, grip, lift, lower, ' +
+    'drag clear, push aside, pull free, swing the arm across.\n' +
+    '- NEVER use fine or abstract motions that look like nothing on camera: tighten, ' +
+    're-seat, adjust, secure, inspect, assess, monitor, stabilise in place, check.\n' +
+    '- Name the specific visible object the arm touches.\n' +
+    '- If the object is not already within the arm\'s reach, the action MUST begin with the ' +
+    'robot driving over to it, then acting.\n' +
+    '- One actor, one continuous take, fixed camera, ending in a clear visible result. ' +
+    'No cuts, no location changes, no sound.\n' +
+    'Reply with json only, exactly {"actions": ["...", ...]}, one sentence per string.';
   const out = await (await fetch('/api/llm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -289,6 +303,9 @@ async function mutateCaptionEvents(baseCaption, goal, actions) {
   }
   const sys = 'You edit PAN2 raw captions. I give you a BASE caption and K actions. ' +
     'For EACH action, output ONLY the replacement value of the caption events array. ' +
+    'Keep every camera_motion entry exactly ["static"] — the camera never moves. ' +
+    'Describe only gross, visually obvious movement of the robot and the objects it ' +
+    'touches; never fine manipulation that would look like a still frame on camera. ' +
     'Reply with json only, exactly {"variants": [...]} with K elements in action order; ' +
     'each element is the events array for that action (a json array of event objects).';
   const out = await (await fetch('/api/llm', {
@@ -319,7 +336,16 @@ async function mutateCaptionEvents(baseCaption, goal, actions) {
     const events = Array.isArray(item) ? item : item && item.events;
     if (!Array.isArray(events)) throw new Error(`mutate: variant ${i + 1} has no events array. Hit Run again.`);
     const v = JSON.parse(JSON.stringify(baseCaption));
-    v.events = events;
+    // Force a static camera on every event. If the LLM slips a pan or orbit into one
+    // branch, that branch's whole frame changes and it is no longer comparable with
+    // its siblings — the one thing the raw-freeze design exists to prevent.
+    v.events = events.map((ev) => {
+      if (!ev || typeof ev !== 'object') return ev;
+      const range = ev.time_range_sec || '0 to 5';
+      return Object.assign({}, ev, {
+        camera_motion: [{ time_range_sec: range, camera_motion: ['static'] }],
+      });
+    });
     return v;
   });
 }
