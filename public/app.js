@@ -508,7 +508,8 @@ async function runEpisode() {
       }
     }
     ep.finished = new Date().toISOString();
-    setStatus(`done: ${ep.steps.length} steps. Rejected branches stay on screen — they are the evidence.`);
+    const epid = await uploadEpisode();
+    setStatus(`done: ${ep.steps.length} steps${epid ? ` (saved as ${epid})` : ''}. Rejected branches stay on screen — they are the evidence.`);
   } catch (e) {
     console.error(e);
     setStatus('FAILED: ' + e.message);
@@ -523,14 +524,30 @@ function mean(xs) {
   return v.length ? v.reduce((a, b) => a + b, 0) / v.length : null;
 }
 
-function exportEpisode() {
+async function uploadEpisode() {
+  if (!state.episode) return null;
+  try {
+    const r = await (await fetch('/api/episodes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(state.episode),
+    })).json();
+    return r.id || null;
+  } catch (e) {
+    console.warn('episode upload failed', e.message);
+    return null;
+  }
+}
+
+async function exportEpisode() {
   if (!state.episode) return alert('nothing to export yet');
+  const id = await uploadEpisode();
   const blob = new Blob([JSON.stringify(state.episode, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `episode-${Date.now()}.json`;
+  a.download = `${id || `episode-${Date.now()}`}.json`;
   a.click();
-  setStatus('episode JSON exported. Videos live under /cache/<id>/output.mp4 (see server log).');
+  setStatus(`episode exported${id ? ` + saved server-side as ${id}` : ''}. Videos live under /cache/<id>/output.mp4.`);
 }
 
 document.addEventListener('DOMContentLoaded', boot);

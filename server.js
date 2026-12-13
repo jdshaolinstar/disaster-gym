@@ -22,8 +22,10 @@ const LLM_MODEL = process.env.LLM_MODEL || '';
 const ROOT = __dirname;
 const CACHE_DIR = path.join(ROOT, 'cache');
 const SCEN_DIR = path.join(ROOT, 'public', 'scenarios');
+const EP_DIR = path.join(CACHE_DIR, 'episodes');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 fs.mkdirSync(SCEN_DIR, { recursive: true });
+fs.mkdirSync(EP_DIR, { recursive: true });
 
 // Direct first-party keys win when present; otherwise Runware's OpenAI-compatible
 // endpoint serves OpenAI/Claude/Gemini models on the Runware key.
@@ -440,6 +442,29 @@ app.post('/api/score', async (req, res) => {
   } catch (e) {
     console.error('[score] failed', e.message);
     res.status(e.code || 500).json({ error: String(e.message || e) });
+  }
+});
+
+// ---------- episode records (so runs are inspectable server-side) ----------
+
+app.post('/api/episodes', (req, res) => {
+  try {
+    const id = `episode-${Date.now()}`;
+    fs.writeFileSync(path.join(EP_DIR, `${id}.json`), JSON.stringify(req.body || {}, null, 2));
+    console.log(`[episode] saved ${id}`);
+    res.json({ id });
+  } catch (e) {
+    console.error('[episode] save failed', e.message);
+    res.status(500).json({ error: String(e.message || e) });
+  }
+});
+
+app.get('/api/episodes', (req, res) => {
+  try {
+    const files = fs.readdirSync(EP_DIR).filter((f) => f.endsWith('.json')).sort();
+    res.json({ episodes: files });
+  } catch (e) {
+    res.status(500).json({ error: String(e.message || e) });
   }
 });
 
