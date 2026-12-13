@@ -164,10 +164,11 @@ app.post('/api/generations', async (req, res) => {
     if (seed !== undefined) input.seed = seed;
     if (starting_frame) input.starting_frame = starting_frame;
     if (prompt_mode) input.prompt_mode = prompt_mode;
-    // 429 quota rejections are explicit (nothing started) → honor retry-after and retry.
-    // Burst allowance is ~3 back-to-back creates, so fan-out must stagger (see app.js).
+    // 429 rejections are explicit (nothing started) → retry. Two flavors:
+    // - quota/burst: short wait, honor retry-after. Fan-out staggers (see app.js).
+    // - no_capacity: GPU drought, waits grow to ~60s, rides out ~6 min per create.
     let r, text;
-    for (let attempt = 0; attempt < 9; attempt++) {
+    for (let attempt = 0; attempt < 12; attempt++) {
       r = await fetch(`${REACTOR_BASE}/generations`, {
         method: 'POST',
         headers: {
@@ -177,13 +178,22 @@ app.post('/api/generations', async (req, res) => {
         body: JSON.stringify({ model: 'reactor/fast-pan2', input }),
       });
       text = await r.text();
-      if (r.status !== 429 || !/quota|rate|too many/i.test(text)) break;
-      let wait = 2;
-      try {
-        const b = JSON.parse(text);
-        if (b.retry_after_seconds) wait = Number(b.retry_after_seconds) || 2;
-      } catch { /* keep default */ }
-      console.log(`[create] 429 quota (attempt ${attempt + 1}), waiting ${wait}s`);
+      if (r.status !== 429) break;
+      const isQuota = /quota|rate|too many/i.test(text);
+      const isCapacity = /no_capacity|no available capacity|capacity/i.test(text);
+      if (!isQuota && !isCapacity) break;
+      let wait;
+      if (isCapacity) {
+        wait = Math.min(10 + attempt * 10, 60); // 10,20,30,40,50,60,60...
+        console.log(`[create] 429 NO_CAPACITY (attempt ${attempt + 1}/12), waiting ${wait}s`);
+      } else {
+        wait = 2;
+        try {
+          const b = JSON.parse(text);
+          if (b.retry_after_seconds) wait = Number(b.retry_after_seconds) || 2;
+        } catch { /* keep default */ }
+        console.log(`[create] 429 quota (attempt ${attempt + 1}), waiting ${wait}s`);
+      }
       await new Promise((res) => setTimeout(res, wait * 1000 + 400));
     }
     // Log the id immediately; never auto-retry a failed create (it may have started).
