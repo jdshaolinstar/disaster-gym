@@ -729,8 +729,49 @@ const KONTEXT_H = 720;
 app.post('/api/generate-scenario', async (req, res) => {
   try {
     if (!RUNWARE_KEY) return res.status(503).json({ error: 'no Runware key on server' });
-    const { incident } = req.body || {};
+    const { incident, view } = req.body || {};
     if (!incident) return res.status(400).json({ error: 'incident description required' });
+
+    // First-person (wrist-camera) scenarios skip Kontext entirely. There is no robot
+    // identity to preserve when the robot is behind the lens — only a gripper enters
+    // the frame — so handing Kontext the canonical robot would composite a whole
+    // machine into a shot that is supposed to be looking out of it.
+    if (String(view || '') === 'first-person') {
+      const task = {
+        taskType: 'imageInference',
+        taskUUID: require('crypto').randomUUID(),
+        model: RUNWARE_IMAGE_MODEL,
+        positivePrompt:
+          'First-person point-of-view photograph from a head-mounted camera on a two-armed ' +
+          'robot. BOTH robotic arms are visible: a left arm entering from the lower-left ' +
+          'corner and a right arm entering from the lower-right corner, each ending in a ' +
+          'black-and-steel two-finger gripper, reaching forward toward the hazard, the way ' +
+          'your own two hands appear in your view. The scene ahead: ' + String(incident) + '. ' +
+          'Photorealistic documentary photograph, harsh available light, sharp detail on ' +
+          'the hazard, the arms slightly soft in the foreground.',
+        negativePrompt:
+          'third person, robot body visible, whole robot, excavator, vehicle, single arm, one hand, human hands, ' +
+          'cartoon, 3d render, cgi, illustration, watermark, text, low quality, blurry',
+        width: 1280,
+        height: 704,
+        numberResults: 1,
+        outputType: 'dataURI',
+        outputFormat: 'PNG',
+      };
+      console.log(`[scenario-gen] first-person "${String(incident).slice(0, 50)}"…`);
+      const r0 = await fetch('https://api.runware.ai/v1', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${RUNWARE_KEY}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify([task]),
+      });
+      const b0 = await r0.json();
+      if (!r0.ok) return res.status(502).json({ error: `flux ${r0.status}: ${JSON.stringify(b0).slice(0, 400)}` });
+      const o0 = (b0.data || [])[0] || {};
+      if (!o0.imageDataURI) return res.status(502).json({ error: `no image: ${JSON.stringify(b0).slice(0, 400)}` });
+      console.log('[scenario-gen] first-person done');
+      return res.json({ imageDataUrl: o0.imageDataURI, model: RUNWARE_IMAGE_MODEL, view: 'first-person' });
+    }
+
     if (!fs.existsSync(ROBOT_REF)) {
       return res.status(500).json({ error: 'canonical robot image missing at public/robot/canonical.png' });
     }
