@@ -176,31 +176,63 @@ async function proposeActions(goal, k, sceneHint) {
     }),
   })).json();
   if (out.error) throw new Error('propose: ' + out.error);
-  const arr = JSON.parse(stripFences(out.text));
-  if (!Array.isArray(arr) || arr.length < k) throw new Error('proposer returned < K actions');
+  const arr = parseJsonArray(out.text, 'propose');
+  if (!Array.isArray(arr) || arr.length < k) throw new Error(`proposer returned ${Array.isArray(arr) ? arr.length : 'non-array'}, need ${k}. Hit Run again.`);
   return arr.slice(0, k).map(String);
 }
 
+function parseJsonArray(text, what) {
+  const clean = stripFences(text);
+  try {
+    return JSON.parse(clean);
+  } catch (e1) {
+    // Fallback: extract the outermost [...] span (drops commentary around it).
+    const s = clean.indexOf('[');
+    const e = clean.lastIndexOf(']');
+    if (s >= 0 && e > s) {
+      try { return JSON.parse(clean.slice(s, e + 1)); } catch { /* fall through */ }
+    }
+    console.error(`[${what}] unparseable LLM output:`, clean.slice(0, 1500));
+    throw new Error(`${what}: LLM returned malformed JSON (len ${clean.length}, ` +
+      `tail …${clean.slice(-160)}). Just hit Run again.`);
+  }
+}
+
 async function mutateCaptionEvents(baseCaption, goal, actions) {
-  // baseCaption: object. Returns K caption objects differing (mostly) in events.
-  const sys = 'You edit PAN2 raw caption JSON. Change ONLY the events array and contained_actions ' +
-    'inside it to depict the requested action. Keep video_style, lighting, perspective_view, ' +
-    'subjects_lifecycle, init_frame_visual_description byte-identical. ' +
-    'Reply as a JSON array of full caption objects, one per requested action, no other text.';
+  // Ask the LLM for ONLY the replacement events arrays (small), then splice them
+  // into clones of the base caption here. This enforces byte-identical frozen
+  // fields and avoids truncated giant outputs.
+  if (!baseCaption || !Array.isArray(baseCaption.events)) {
+    throw new Error('mutate: base caption has no events array (keys: ' +
+      Object.keys(baseCaption || {}).join(',') + ')');
+  }
+  const sys = 'You edit PAN2 raw captions. I give you a BASE caption and K actions. ' +
+    'For EACH action, output ONLY the replacement value of the caption events array. ' +
+    'Output format: one single COMPACT JSON array with K elements in action order; ' +
+    'each element is the events array for that action (or {"events": [...]}). ' +
+    'Reply with ONLY that JSON: no markdown, no commentary, no other keys.';
   const out = await (await fetch('/api/llm', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       model: llmModel(),
       system: sys,
-      maxTokens: 8000,
-      parts: [{ text: `GOAL: ${goal}\nBASE CAPTION:\n${JSON.stringify(baseCaption)}\nACTIONS:\n${actions.map((a, i) => `${i + 1}. ${a}`).join('\n')}` }],
+      maxTokens: 12000,
+      parts: [{ text: `GOAL: ${goal}\nBASE CAPTION:\n${JSON.stringify(baseCaption)}\nACTIONS:\n${actions.map((a, i) => `${i + 1}. ${a}`).join('\n')}\nReturn the K events arrays now.` }],
     }),
   })).json();
   if (out.error) throw new Error('mutate: ' + out.error);
-  const arr = JSON.parse(stripFences(out.text));
-  if (!Array.isArray(arr) || arr.length < actions.length) throw new Error('mutator returned < K captions');
-  return arr.slice(0, actions.length);
+  const arr = parseJsonArray(out.text, 'mutate');
+  if (!Array.isArray(arr) || arr.length < actions.length) {
+    throw new Error(`mutate: got ${Array.isArray(arr) ? arr.length : 'non-array'} variants, need ${actions.length}. Hit Run again.`);
+  }
+  return arr.slice(0, actions.length).map((item, i) => {
+    const events = Array.isArray(item) ? item : item && item.events;
+    if (!Array.isArray(events)) throw new Error(`mutate: variant ${i + 1} has no events array. Hit Run again.`);
+    const v = JSON.parse(JSON.stringify(baseCaption));
+    v.events = events;
+    return v;
+  });
 }
 
 async function scoreClip(goal, action, startPath, endPath) {
