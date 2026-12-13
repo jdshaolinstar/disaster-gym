@@ -338,6 +338,7 @@
     };
     document.getElementById('scene-name').value = names[e.target.value] || 'Scenario';
     rebuild();
+    refreshPhotorealPrompt();
   };
 
   document.getElementById('png-btn').onclick = async () => {
@@ -383,7 +384,82 @@
     if (w && sk) w.plugInto(sk);
   };
 
+  // ---------- photoreal pipeline (optional) ----------
+
+  const PHOTOREAL_PROMPTS = {
+    pole: 'amateur documentary photograph, storm-damaged leaning wooden utility pole with sagging black power cables, one red live wire down on cracked asphalt road, gray metal junction box at base, suburban street with blurred houses and trees in background, overcast daylight, wet pavement reflections, debris scattered, ultra photorealistic, shot on phone, natural grain, high detail',
+    tangle: 'amateur documentary photograph, tangled fallen electrical cables in blue red yellow and green snagged on a toppled gray metal cabinet and wooden cable spool, industrial accident scene, concrete floor, overcast daylight, ultra photorealistic, shot on phone, natural grain, high detail',
+    shelf: 'amateur documentary photograph, collapsed industrial warehouse shelving with fallen cardboard boxes and a snagged blue cable, concrete floor, dusty air, overcast daylight through windows, ultra photorealistic, shot on phone, natural grain, high detail',
+  };
+  let photorealDataUrl = null;
+
+  function refreshPhotorealPrompt() {
+    document.getElementById('pr-prompt').value =
+      PHOTOREAL_PROMPTS[params().kind] || PHOTOREAL_PROMPTS.pole;
+    document.getElementById('pr-preview').hidden = true;
+    photorealDataUrl = null;
+  }
+
+  document.getElementById('pr-strength').oninput = (e) => {
+    document.getElementById('pr-s-val').textContent = (e.target.value / 100).toFixed(2);
+  };
+
+  document.getElementById('enhance-btn').onclick = async (e) => {
+    const btn = e.target;
+    btn.disabled = true;
+    btn.textContent = 'Enhancing… (~30s)';
+    try {
+      scene.render();
+      const out = await (await fetch('/api/photoreal', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageDataUrl: canvas.toDataURL('image/png'),
+          prompt: document.getElementById('pr-prompt').value,
+          strength: document.getElementById('pr-strength').value / 100,
+        }),
+      })).json();
+      if (out.error) throw new Error(out.error);
+      photorealDataUrl = out.imageDataUrl;
+      document.getElementById('pr-img').src = photorealDataUrl;
+      document.getElementById('pr-meta').textContent =
+        `seed ${out.seed} · ${out.model} · 1280×704 (PAN2 will centre-crop)`;
+      document.getElementById('pr-preview').hidden = false;
+    } catch (err) {
+      alert('enhance failed: ' + err.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '✨ Enhance to photoreal';
+    }
+  };
+
+  document.getElementById('pr-send-btn').onclick = async (e) => {
+    const btn = e.target;
+    if (!photorealDataUrl) return;
+    btn.disabled = true;
+    try {
+      const out = await (await fetch('/api/scenarios', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: (document.getElementById('scene-name').value || 'Scenario') + ' (photo-real)',
+          difficulty: document.getElementById('scene-diff').value,
+          source: 'Photo-real',
+          imageDataUrl: photorealDataUrl,
+        }),
+      })).json();
+      if (out.error) throw new Error(out.error);
+      btn.textContent = 'Sent ✓ — see library';
+      setTimeout(() => { btn.textContent = 'Send photoreal to library'; }, 2500);
+    } catch (err) {
+      alert('send failed: ' + err.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
   rebuild();
+  refreshPhotorealPrompt();
   engine.runRenderLoop(() => { if (scene) scene.render(); });
   window.addEventListener('resize', () => engine.resize());
 

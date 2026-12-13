@@ -12,8 +12,10 @@
   .panel { min-width: 260px; max-width: 320px; background: var(--panel);
     border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
   .panel label { display: block; font-size: 12px; color: var(--dim); margin: 10px 0 2px; }
-  .panel input, .panel select { width: 100%; background: var(--bg); border: 1px solid var(--line);
-    color: var(--ink); border-radius: 6px; padding: 7px; }
+  .panel input, .panel select, .panel textarea { width: 100%; background: var(--bg);
+    border: 1px solid var(--line); color: var(--ink); border-radius: 6px; padding: 7px;
+    font: 12px/1.4 system-ui, sans-serif; }
+  #pr-img { width: 100%; border-radius: 8px; border: 1px solid var(--line); margin-top: 10px; }
   .panel .row { display: flex; gap: 8px; margin-top: 12px; }
   .panel .row .btn { flex: 1; }
 </style>
@@ -64,6 +66,20 @@
         <button id="plug-btn" class="btn">Plug wire → socket</button>
       </div>
       <p class="hint" id="wire-status">wire: unplugged</p>
+      <label>Photoreal pipeline (optional 3D → photo → PAN2)</label>
+      <textarea id="pr-prompt" rows="4"></textarea>
+      <label>Remix strength <span id="pr-s-val">0.75</span></label>
+      <input id="pr-strength" type="range" min="50" max="90" value="75">
+      <div class="row">
+        <button id="enhance-btn" class="btn">✨ Enhance to photoreal</button>
+      </div>
+      <div id="pr-preview" hidden>
+        <img id="pr-img" alt="photoreal preview">
+        <div class="row">
+          <button id="pr-send-btn" class="btn primary">Send photoreal to library</button>
+        </div>
+        <p class="hint" id="pr-meta"></p>
+      </div>
       <p class="hint">Tip: make a scenario <i>family</i> — same scene, 3–4 camera
       angles. One scenario becomes a curriculum.</p>
     </div>

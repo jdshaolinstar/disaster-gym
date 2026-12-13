@@ -455,6 +455,55 @@ app.post('/api/score', async (req, res) => {
   }
 });
 
+// ---------- photoreal enhancement (Runware img2img) ----------
+// Body: { imageDataUrl, prompt?, negativePrompt?, strength? (0..1, default 0.75) }
+// → { imageDataUrl, seed, imageUUID, model }
+const RUNWARE_IMAGE_MODEL = process.env.RUNWARE_IMAGE_MODEL || 'runware:101@1'; // FLUX dev
+app.post('/api/photoreal', async (req, res) => {
+  try {
+    if (!RUNWARE_KEY) return res.status(503).json({ error: 'no Runware key on server' });
+    const { imageDataUrl, prompt, negativePrompt, strength } = req.body || {};
+    if (!imageDataUrl || !imageDataUrl.startsWith('data:image/')) {
+      return res.status(400).json({ error: 'imageDataUrl (data URI) required' });
+    }
+    const s = strength === undefined ? 0.75 : Math.max(0, Math.min(1, Number(strength)));
+    const task = {
+      taskType: 'imageInference',
+      taskUUID: require('crypto').randomUUID(),
+      model: RUNWARE_IMAGE_MODEL,
+      positivePrompt: prompt ||
+        'amateur documentary photograph of the same scene, ultra photorealistic, natural lighting, realistic materials, high detail',
+      negativePrompt: negativePrompt || 'cartoon, 3d render, video game, cgi, low quality, blurry, watermark, illustration',
+      seedImage: imageDataUrl,
+      strength: s,
+      width: 1280,
+      height: 704,
+      numberResults: 1,
+      outputType: 'dataURI',
+      outputFormat: 'PNG',
+    };
+    console.log(`[photoreal] enhancing (strength ${s}, ${RUNWARE_IMAGE_MODEL})…`);
+    const r = await fetch('https://api.runware.ai/v1', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${RUNWARE_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify([task]),
+    });
+    const body = await r.json();
+    if (!r.ok) {
+      return res.status(502).json({ error: `runware images ${r.status}: ${JSON.stringify(body).slice(0, 500)}` });
+    }
+    const out = (body.data || [])[0] || {};
+    if (!out.imageDataURI) {
+      return res.status(502).json({ error: `no image in response: ${JSON.stringify(body).slice(0, 500)}` });
+    }
+    console.log(`[photoreal] done (seed ${out.seed})`);
+    res.json({ imageDataUrl: out.imageDataURI, seed: out.seed || null, imageUUID: out.imageUUID || null, model: RUNWARE_IMAGE_MODEL });
+  } catch (e) {
+    console.error('[photoreal] failed', e.message);
+    res.status(500).json({ error: String(e.message || e) });
+  }
+});
+
 // ---------- episode records (so runs are inspectable server-side) ----------
 
 app.post('/api/episodes', (req, res) => {
