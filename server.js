@@ -382,7 +382,7 @@ app.post('/api/llm', async (req, res) => {
     res.json(await callLlm(req.body || {}));
   } catch (e) {
     console.error('[llm] failed', e.message);
-    res.status(e.code || 500).json({ error: String(e.message || e) });
+    res.status(Number.isInteger(e.code) ? e.code : 500).json({ error: String(e.message || e) });
   }
 });
 
@@ -452,9 +452,54 @@ app.post('/api/score', async (req, res) => {
     res.json({ score: Math.max(0, Math.min(1, Number(parsed.score))), rationale: String(parsed.rationale || '').slice(0, 300), provider: out.provider });
   } catch (e) {
     console.error('[score] failed', e.message);
-    res.status(e.code || 500).json({ error: String(e.message || e) });
+    res.status(Number.isInteger(e.code) ? e.code : 500).json({ error: String(e.message || e) });
   }
 });
+
+
+// ---------- filmstrip: let the judge see MOTION, not just the final frame ----------
+// A last frame alone cannot tell "pulled the cable clear" from "nothing happened".
+// Tile 4 frames of the clip into one image: same image count to the model, four
+// times the information. Cached beside the clip, built once.
+const { execFileSync } = require('child_process');
+const FFMPEG = process.env.FFMPEG_PATH || 'ffmpeg';
+let ffmpegOk = null;
+
+function haveFfmpeg() {
+  if (ffmpegOk !== null) return ffmpegOk;
+  try {
+    execFileSync(FFMPEG, ['-version'], { stdio: 'ignore' });
+    ffmpegOk = true;
+  } catch {
+    console.log('[strip] ffmpeg not found — judge falls back to last frames only');
+    ffmpegOk = false;
+  }
+  return ffmpegOk;
+}
+
+// '/cache/<id>/last_frame.png' -> base64 of a 2x2 filmstrip, or null.
+function filmstripB64(endPath) {
+  if (!haveFfmpeg()) return null;
+  const m = /^\/cache\/([^/]+)\//.exec(String(endPath || ''));
+  if (!m) return null;
+  const dir = path.join(CACHE_DIR, m[1]);
+  const video = path.join(dir, 'output.mp4');
+  const strip = path.join(dir, 'strip.png');
+  if (!fs.existsSync(video)) return null;
+  if (!fs.existsSync(strip)) {
+    try {
+      execFileSync(FFMPEG, ['-y', '-loglevel', 'error', '-i', video,
+        '-vf', "select='eq(n\\,0)+eq(n\\,40)+eq(n\\,80)+eq(n\\,120)',scale=512:288,tile=2x2",
+        '-frames:v', '1', strip], { stdio: 'ignore' });
+    } catch (e) {
+      console.log(`[strip] failed for ${m[1]}: ${String(e.message).slice(0, 120)}`);
+      return null;
+    }
+  }
+  try {
+    return { imageBase64: fs.readFileSync(strip).toString('base64'), mime: 'image/png' };
+  } catch { return null; }
+}
 
 // ---------- listwise judge ----------
 // Independent absolute scores proved unstable: the SAME action at two seeds scored
@@ -478,11 +523,20 @@ app.post('/api/rank', async (req, res) => {
     // ranking R times, average per candidate, and report how often the winner
     // agreed. Low agreement is a real signal that there is no clear best action.
     const R = Math.max(1, Math.min(5, Number(repeats) || 1));
-    const parts = [{
+    // Position bias is real and large: two BIT-IDENTICAL clips (same md5) presented as
+    // candidate 0 and candidate 1 scored 0.95 and 0.67, with the judge writing "less
+    // convincing than candidate 0". So shuffle the presentation order on every vote and
+    // map the scores back. With several votes the bias averages out instead of handing
+    // the win to whoever is listed first.
+    const buildParts = (order) => {
+      const parts = [{
       text:
         `GOAL: ${goal}\n\n` +
         `You are judging ${candidates.length} candidate futures a robot imagined before acting. ` +
-        'The BEFORE frame is the shared starting state. Each candidate shows the END frame its action led to.\n\n' +
+        'The BEFORE frame is the shared starting state. Each candidate is then shown as four ' +
+        'frames of its 5-second clip, tiled in one image and read left-to-right, top-to-bottom: ' +
+        'start, one third, two thirds, end. Judge the MOTION across those four frames, not just ' +
+        'the final one — a candidate whose four frames look the same did nothing.\n\n' +
         'Compare them AGAINST EACH OTHER, then score each 0.00-1.00 on: ' +
         '(1) visible progress toward the goal, (2) nothing toppled or broke that should not have, ' +
         '(3) no collision or contact that would be unsafe, (4) the motion is physically plausible.\n\n' +
@@ -492,12 +546,29 @@ app.post('/api/rank', async (req, res) => {
         'Reply as json only: {"scores":[{"i":<index>,"score":<number>,"rationale":"<one short line>"}]} ' +
         'with one entry per candidate, in index order.',
     }];
-    if (startPath) { parts.push({ text: 'BEFORE (shared start):' }); parts.push(localImageB64(startPath)); }
-    candidates.forEach((c, i) => {
-      parts.push({ text: `CANDIDATE ${i} — action: ${c.action}\nEND frame:` });
-      if (c.endPath) parts.push(localImageB64(c.endPath));
-    });
-    const askOnce = () => callLlm({
+      if (startPath) { parts.push({ text: 'BEFORE (shared start):' }); parts.push(localImageB64(startPath)); }
+      order.forEach((origIdx, slot) => {
+        const c = candidates[origIdx];
+        const strip = filmstripB64(c.endPath);
+        parts.push({
+          text: `CANDIDATE ${slot} — action: ${c.action}\n` +
+            (strip ? 'Four frames of its clip (start → end):' : 'END frame:'),
+        });
+        if (strip) parts.push(strip);
+        else if (c.endPath) parts.push(localImageB64(c.endPath));
+      });
+      return parts;
+    };
+
+    const shuffled = () => {
+      const a = candidates.map((_, i) => i);
+      for (let i = a.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [a[i], a[j]] = [a[j], a[i]];
+      }
+      return a;
+    };
+    const askOnce = (parts) => callLlm({
       model,
       system: 'You rank imagined robot outcomes against each other. Reply with json only.',
       maxTokens: 1500,
@@ -542,14 +613,18 @@ app.post('/api/rank', async (req, res) => {
     const rationales = [];     // first non-empty rationale per candidate
     let provider = null;
     for (let r = 0; r < R; r++) {
-      const out = await askOnce();
+      const order = shuffled();                       // slot -> original index
+      const out = await askOnce(buildParts(order));
       provider = out.provider;
       const rows = parseRows(out.text);
-      const vote = candidates.map((c, i) => {
-        const row = rows.find((x) => Number(x.i) === i) || rows[i] || {};
+      const vote = candidates.map(() => null);
+      order.forEach((origIdx, slot) => {
+        const row = rows.find((x) => Number(x.i) === slot) || rows[slot] || {};
         const n = Number(row.score);
-        if (!rationales[i] && row.rationale) rationales[i] = String(row.rationale).slice(0, 300);
-        return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : null;
+        if (!rationales[origIdx] && row.rationale) {
+          rationales[origIdx] = String(row.rationale).slice(0, 300);
+        }
+        vote[origIdx] = Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : null;
       });
       votes.push(vote);
     }
@@ -586,7 +661,7 @@ app.post('/api/rank', async (req, res) => {
     res.json({ scores, winner, spread, agreement, margin, decisive, repeats: R, provider });
   } catch (e) {
     console.error('[rank] failed', e.message);
-    res.status(e.code || 500).json({ error: String(e.message || e) });
+    res.status(Number.isInteger(e.code) ? e.code : 500).json({ error: String(e.message || e) });
   }
 });
 
