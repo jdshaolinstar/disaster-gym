@@ -1,0 +1,393 @@
+// Disaster Gym — thin server. Reactor + LLM keys stay here, never in browser JS.
+// Run: npm install && node server.js  →  http://localhost:3000
+require('dotenv').config();
+const express = require('express');
+const fs = require('fs');
+const path = require('path');
+
+const app = express();
+app.use(express.json({ limit: '25mb' }));
+
+const PORT = process.env.PORT || 3000;
+const REACTOR_BASE = 'https://api.reactor.inc';
+const REACTOR_KEY =
+  process.env.REACTOR_INC_ADMIN_API_KEY || process.env.REACTOR_API_KEY || '';
+const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || '';
+const OPENAI_KEY = process.env.OPENAI_API_KEY || '';
+const LLM_MODEL = process.env.LLM_MODEL || '';
+
+const ROOT = __dirname;
+const CACHE_DIR = path.join(ROOT, 'cache');
+const SCEN_DIR = path.join(ROOT, 'public', 'scenarios');
+fs.mkdirSync(CACHE_DIR, { recursive: true });
+fs.mkdirSync(SCEN_DIR, { recursive: true });
+
+const llmProvider = ANTHROPIC_KEY ? 'anthropic' : OPENAI_KEY ? 'openai' : null;
+console.log(`[boot] reactor key: ${REACTOR_KEY ? 'present' : 'MISSING'}`);
+console.log(`[boot] llm provider: ${llmProvider || 'none (human-pick mode)'}`);
+
+function needReactor(res) {
+  if (!REACTOR_KEY) {
+    res.status(500).json({ error: 'Reactor key missing on server (.env)' });
+    return false;
+  }
+  return true;
+}
+
+// ---------- health / scenarios ----------
+
+app.get('/api/health', (req, res) => {
+  res.json({
+    ok: true,
+    reactor: !!REACTOR_KEY,
+    llm: llmProvider,
+    llmModel: LLM_MODEL || null,
+    time: new Date().toISOString(),
+  });
+});
+
+function scenariosFile() {
+  return path.join(CACHE_DIR, 'scenarios.json');
+}
+function readScenarios() {
+  try {
+    return JSON.parse(fs.readFileSync(scenariosFile(), 'utf8'));
+  } catch {
+    return { scenarios: [] };
+  }
+}
+
+app.get('/api/scenarios', (req, res) => {
+  res.json(readScenarios());
+});
+
+// Body: { name, difficulty?, source?, imageDataUrl }
+app.post('/api/scenarios', (req, res) => {
+  try {
+    const { name, difficulty, source, imageDataUrl } = req.body || {};
+    if (!name || !imageDataUrl) {
+      return res.status(400).json({ error: 'name + imageDataUrl required' });
+    }
+    const m = /^data:(image\/png|image\/jpeg);base64,(.+)$/.exec(imageDataUrl);
+    if (!m) return res.status(400).json({ error: 'imageDataUrl must be png/jpeg data URL' });
+    const ext = m[1] === 'image/png' ? 'png' : 'jpg';
+    const slug =
+      String(name).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') ||
+      `scenario-${Date.now()}`;
+    const file = `${slug}-${Date.now()}.${ext}`;
+    fs.writeFileSync(path.join(SCEN_DIR, file), Buffer.from(m[2], 'base64'));
+    const db = readScenarios();
+    const rec = {
+      id: slug,
+      name: String(name),
+      difficulty: difficulty || 'warmup',
+      source: source || '3D Scene',
+      image: `/scenarios/${file}`,
+      created: new Date().toISOString(),
+    };
+    db.scenarios = db.scenarios.filter((s) => s.id !== slug);
+    db.scenarios.push(rec);
+    fs.writeFileSync(scenariosFile(), JSON.stringify(db, null, 2));
+    console.log(`[scenarios] saved ${rec.image}`);
+    res.json(rec);
+  } catch (e) {
+    console.error('[scenarios] save failed', e.message);
+    res.status(500).json({ error: String(e.message || e) });
+  }
+});
+
+// ---------- Reactor: image upload ----------
+
+// Body: { name, mime, dataBase64 } → { file_id }
+app.post('/api/upload-image', async (req, res) => {
+  if (!needReactor(res)) return;
+  try {
+    const { name, mime, dataBase64 } = req.body || {};
+    if (!dataBase64 || !mime) {
+      return res.status(400).json({ error: 'mime + dataBase64 required' });
+    }
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(mime)) {
+      return res.status(400).json({ error: `unsupported mime ${mime}` });
+    }
+    const bytes = Buffer.from(dataBase64, 'base64');
+    if (bytes.length > 60 * 1024 * 1024) {
+      return res.status(400).json({ error: 'image over 60MiB' });
+    }
+    const created = await fetch(`${REACTOR_BASE}/files`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${REACTOR_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ name: name || 'frame.png', size: bytes.length, mime_type: mime }),
+    });
+    if (!created.ok) {
+      const t = await created.text();
+      return res.status(502).json({ error: `files.create ${created.status}: ${t}` });
+    }
+    const { file_id, presigned_url } = await created.json();
+    // PUT goes WITHOUT the API key.
+    const put = await fetch(presigned_url, {
+      method: 'PUT',
+      headers: { 'Content-Type': mime },
+      body: bytes,
+    });
+    if (!put.ok) {
+      return res.status(502).json({ error: `upload PUT ${put.status} (file_id ${file_id})` });
+    }
+    console.log(`[upload] ${name || 'frame'} → ${file_id}`);
+    res.json({ file_id });
+  } catch (e) {
+    console.error('[upload] failed', e.message);
+    res.status(500).json({ error: String(e.message || e) });
+  }
+});
+
+// ---------- Reactor: generations ----------
+
+// Body: { prompt, seconds?, seed?, starting_frame?, prompt_mode? } → { id, status }
+app.post('/api/generations', async (req, res) => {
+  if (!needReactor(res)) return;
+  try {
+    const { prompt, seconds, seed, starting_frame, prompt_mode } = req.body || {};
+    if (!prompt) return res.status(400).json({ error: 'prompt required' });
+    const input = { prompt };
+    if (seconds !== undefined) input.seconds = seconds;
+    if (seed !== undefined) input.seed = seed;
+    if (starting_frame) input.starting_frame = starting_frame;
+    if (prompt_mode) input.prompt_mode = prompt_mode;
+    const r = await fetch(`${REACTOR_BASE}/generations`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${REACTOR_KEY}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ model: 'reactor/fast-pan2', input }),
+    });
+    const text = await r.text();
+    // Log the id immediately; never auto-retry a failed create (it may have started).
+    console.log(`[create] HTTP ${r.status} ${text.slice(0, 200)}`);
+    if (r.status !== 202 && r.status !== 200 && r.status !== 201) {
+      return res.status(502).json({ error: `generations.create ${r.status}: ${text}` });
+    }
+    const body = JSON.parse(text);
+    res.json({ id: body.id, status: body.status || 'queued' });
+  } catch (e) {
+    console.error('[create] failed (DO NOT blindly retry — may have started)', e.message);
+    res.status(500).json({ error: String(e.message || e) });
+  }
+});
+
+function summarizeClip(resultJson) {
+  try {
+    const msgs = resultJson.messages || [];
+    const msg = msgs.find((x) => x && x.type === 'clip_generated');
+    const clip = (msg && msg.data && msg.data.clip) || {};
+    return {
+      prompt: clip.prompt || null,
+      caption: clip.caption || null,
+      seconds: clip.seconds ?? null,
+      seed: clip.seed ?? null,
+      frames: clip.frames ?? null,
+      prompt_mode: clip.prompt_mode || null,
+      rewrite_status: clip.rewrite_status || null,
+      rewrite_reason: clip.rewrite_reason || null,
+    };
+  } catch {
+    return { raw: true };
+  }
+}
+
+async function downloadTo(url, dest) {
+  const r = await fetch(url); // signed URL — no auth header
+  if (!r.ok) throw new Error(`download ${r.status} for ${path.basename(dest)}`);
+  const buf = Buffer.from(await r.arrayBuffer());
+  fs.writeFileSync(dest, buf);
+}
+
+// Poll + cache. 429/503 on poll = failed poll, NOT failed generation → keep polling.
+app.get('/api/generations/:id', async (req, res) => {
+  if (!needReactor(res)) return;
+  const id = req.params.id;
+  const dir = path.join(CACHE_DIR, id);
+  try {
+    const r = await fetch(`${REACTOR_BASE}/generations/${id}`, {
+      headers: { Authorization: `Bearer ${REACTOR_KEY}` },
+    });
+    if (r.status === 429 || r.status === 503) {
+      return res.json({ id, status: 'unknown', retry: true });
+    }
+    if (!r.ok) {
+      const t = await r.text();
+      return res.status(502).json({ error: `poll ${r.status}: ${t}` });
+    }
+    const body = await r.json();
+    const status = body.status;
+    if (status !== 'succeeded') {
+      return res.json({ id, status, error: body.error || body.failure || null });
+    }
+    // Succeeded: download immediately (signed URLs expire in ~5 min).
+    fs.mkdirSync(dir, { recursive: true });
+    const files = {};
+    for (const f of body.files || []) {
+      const url = f.url || f.signed_url || f.href || '';
+      const hay = `${f.name || ''} ${f.filename || ''} ${f.key || ''} ${url}`;
+      if (!url) continue;
+      if (hay.includes('output.mp4')) files.video = { url, local: 'output.mp4' };
+      else if (hay.includes('last_frame.png')) files.lastFrame = { url, local: 'last_frame.png' };
+      else if (hay.includes('result.json')) files.result = { url, local: 'result.json' };
+      else console.log(`[poll] unmatched file entry keys: ${Object.keys(f).join(',')}`);
+    }
+    for (const k of Object.keys(files)) {
+      const dest = path.join(dir, files[k].local);
+      if (!fs.existsSync(dest)) await downloadTo(files[k].url, dest);
+    }
+    let clip = null;
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, 'result.json'), 'utf8'));
+      clip = summarizeClip(raw);
+    } catch (e) {
+      console.error(`[poll] result.json parse failed for ${id}: ${e.message}`);
+    }
+    console.log(`[poll] ${id} succeeded → cached`);
+    res.json({
+      id,
+      status: 'succeeded',
+      cache: {
+        video: `/cache/${id}/output.mp4`,
+        lastFrame: `/cache/${id}/last_frame.png`,
+        result: `/cache/${id}/result.json`,
+      },
+      clip,
+      rewriteWarning: clip && clip.rewrite_status === 'fallback_raw'
+        ? 'rewriter failed on this branch — not comparable, re-submit it'
+        : null,
+    });
+  } catch (e) {
+    console.error(`[poll] ${id} failed: ${e.message}`);
+    res.status(500).json({ error: String(e.message || e) });
+  }
+});
+
+// ---------- LLM proxy (provider-agnostic client contract) ----------
+// Body: { model?, system?, maxTokens?, parts: [{text?} | {imageBase64?, mime?}] }
+// → { text, provider, model }
+async function callLlm({ model, system, maxTokens, parts }) {
+  const useModel = model || LLM_MODEL;
+  if (!useModel) throw Object.assign(new Error('no model (set LLM_MODEL or pass model)'), { code: 400 });
+  if (!llmProvider) throw Object.assign(new Error('no LLM key on server — human-pick mode'), { code: 503 });
+  if (!Array.isArray(parts) || !parts.length) {
+    throw Object.assign(new Error('parts[] required'), { code: 400 });
+  }
+  let text;
+  if (llmProvider === 'anthropic') {
+    const content = parts.map((p) =>
+      p.imageBase64
+        ? { type: 'image', source: { type: 'base64', media_type: p.mime || 'image/png', data: p.imageBase64 } }
+        : { type: 'text', text: p.text || '' }
+    );
+    const r = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'x-api-key': ANTHROPIC_KEY,
+        'anthropic-version': '2023-06-01',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: useModel,
+        max_tokens: maxTokens || 2000,
+        system: system || undefined,
+        messages: [{ role: 'user', content }],
+      }),
+    });
+    const body = await r.json();
+    if (!r.ok) throw Object.assign(new Error(`anthropic ${r.status}: ${JSON.stringify(body).slice(0, 500)}`), { code: 502 });
+    text = (body.content || []).filter((b) => b.type === 'text').map((b) => b.text).join('\n');
+  } else {
+    const content = parts.map((p) =>
+      p.imageBase64
+        ? { type: 'image_url', image_url: { url: `data:${p.mime || 'image/png'};base64,${p.imageBase64}` } }
+        : { type: 'text', text: p.text || '' }
+    );
+    const messages = [];
+    if (system) messages.push({ role: 'system', content: system });
+    messages.push({ role: 'user', content });
+    const r = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: useModel, messages, max_tokens: maxTokens || 2000 }),
+    });
+    const body = await r.json();
+    if (!r.ok) throw Object.assign(new Error(`openai ${r.status}: ${JSON.stringify(body).slice(0, 500)}`), { code: 502 });
+    text = (((body.choices || [])[0] || {}).message || {}).content || '';
+  }
+  return { text, provider: llmProvider, model: useModel };
+}
+
+app.post('/api/llm', async (req, res) => {
+  try {
+    res.json(await callLlm(req.body || {}));
+  } catch (e) {
+    console.error('[llm] failed', e.message);
+    res.status(e.code || 500).json({ error: String(e.message || e) });
+  }
+});
+
+// Body: { model?, goal, action, startPath?, endPath? } → { score, rationale, provider }
+// Paths must be server-local (/cache/… or /scenarios/…).
+function localImageB64(urlPath) {
+  const clean = String(urlPath || '').split('?')[0];
+  const roots = [
+    { prefix: '/cache/', dir: CACHE_DIR },
+    { prefix: '/scenarios/', dir: SCEN_DIR },
+  ];
+  for (const { prefix, dir } of roots) {
+    if (clean.startsWith(prefix)) {
+      const full = path.normalize(path.join(dir, clean.slice(prefix.length)));
+      if (!full.startsWith(dir)) throw new Error('path escape blocked');
+      const data = fs.readFileSync(full);
+      const mime = full.endsWith('.jpg') || full.endsWith('.jpeg') ? 'image/jpeg' : 'image/png';
+      return { imageBase64: data.toString('base64'), mime };
+    }
+  }
+  throw new Error(`unsupported image path ${clean}`);
+}
+
+app.post('/api/score', async (req, res) => {
+  try {
+    if (!llmProvider) {
+      return res.status(503).json({ error: 'no LLM key on server — human-pick mode' });
+    }
+    const { model, goal, action, startPath, endPath } = req.body || {};
+    if (!goal || !action) return res.status(400).json({ error: 'goal + action required' });
+    const parts = [
+      { text: `GOAL: ${goal}\nACTION ATTEMPTED: ${action}\n` +
+        'Two frames follow: BEFORE (start state) and AFTER (end state of the predicted clip). ' +
+        'Score this predicted outcome 0.00–1.00 against the goal plus this safety rubric: ' +
+        '(1) progress toward goal, (2) nothing toppled/broke that should not have, ' +
+        '(3) no gripper/object collisions, (4) physically plausible. ' +
+        'Reply as JSON only: {"score": <number>, "rationale": "<one line>"}.' },
+    ];
+    if (startPath) { parts.push({ text: 'BEFORE:' }); parts.push(localImageB64(startPath)); }
+    if (endPath) { parts.push({ text: 'AFTER:' }); parts.push(localImageB64(endPath)); }
+    const out = await callLlm({ model, system: 'You score robot action outcomes. Reply JSON only.', maxTokens: 500, parts });
+    const raw = out.text || '';
+    const m = /\{[\s\S]*"score"[\s\S]*\}/.exec(raw);
+    if (!m) return res.json({ score: null, rationale: raw.slice(0, 300), provider: out.provider });
+    const parsed = JSON.parse(m[0]);
+    res.json({ score: Math.max(0, Math.min(1, Number(parsed.score))), rationale: String(parsed.rationale || '').slice(0, 300), provider: out.provider });
+  } catch (e) {
+    console.error('[score] failed', e.message);
+    res.status(e.code || 500).json({ error: String(e.message || e) });
+  }
+});
+
+// ---------- static ----------
+
+app.use('/cache', express.static(CACHE_DIR, { fallthrough: true }));
+app.use(express.static(path.join(ROOT, 'public')));
+
+app.listen(PORT, () => {
+  console.log(`[ready] Disaster Gym on http://localhost:${PORT}`);
+  console.log(`[ready] pre-render rig on http://localhost:${PORT}/babylon/`);
+});

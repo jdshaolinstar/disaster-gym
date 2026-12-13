@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Scenario rig — Disaster Gym</title>
+<link rel="stylesheet" href="/styles.css">
+<style>
+  .rig { display: flex; gap: 16px; align-items: flex-start; flex-wrap: wrap; }
+  #render-canvas { width: 100%; max-width: 872px; aspect-ratio: 16/9; border-radius: 10px;
+    border: 1px solid var(--line); background: #000; touch-action: none; }
+  .panel { min-width: 260px; max-width: 320px; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .panel label { display: block; font-size: 12px; color: var(--dim); margin: 10px 0 2px; }
+  .panel input, .panel select { width: 100%; background: var(--bg); border: 1px solid var(--line);
+    color: var(--ink); border-radius: 6px; padding: 7px; }
+  .panel .row { display: flex; gap: 8px; margin-top: 12px; }
+  .panel .row .btn { flex: 1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">SCENARIO RIG</div>
+  <div class="tag">parametric 3D → 1248×704 PNGs → library</div>
+  <div class="spacer"></div>
+  <a class="btn ghost" href="/">← gym</a>
+</header>
+
+<main>
+  <p class="hint">Pick a scene, tune the parameters, drag the <b>yellow wire handles</b>
+  to reshape cables, then export. Renders are exactly 1248×704 for PAN 2.</p>
+  <div class="rig">
+    <canvas id="render-canvas" width="1248" height="704"></canvas>
+    <div class="panel">
+      <label>Scene</label>
+      <select id="scene-pick">
+        <option value="pole">Downed pole · live conductor (hero)</option>
+        <option value="tangle">Tangled cable bundle</option>
+        <option value="shelf">Collapsed shelf</option>
+      </select>
+      <label>Scenario name</label>
+      <input id="scene-name" value="Downed pole, live conductor">
+      <label>Difficulty</label>
+      <select id="scene-diff">
+        <option>warmup</option><option selected>standard</option><option>hard</option>
+      </select>
+      <label>Pole lean (deg)</label>
+      <input id="p-lean" type="range" min="0" max="35" value="18">
+      <label>Wire sag</label>
+      <input id="p-sag" type="range" min="0" max="100" value="55">
+      <label>Camera angle</label>
+      <input id="p-cam" type="range" min="0" max="360" value="35">
+      <label>Clutter</label>
+      <input id="p-clutter" type="range" min="0" max="10" value="4">
+      <div class="row">
+        <button id="rebuild-btn" class="btn">Rebuild</button>
+        <button id="png-btn" class="btn">⬇ PNG</button>
+      </div>
+      <div class="row">
+        <button id="send-btn" class="btn primary">Send to library</button>
+      </div>
+      <label>Wire proxy</label>
+      <div class="row">
+        <button id="plug-btn" class="btn">Plug wire → socket</button>
+      </div>
+      <p class="hint" id="wire-status">wire: unplugged</p>
+      <p class="hint">Tip: make a scenario <i>family</i> — same scene, 3–4 camera
+      angles. One scenario becomes a curriculum.</p>
+    </div>
+  </div>
+</main>
+
+<script src="https://cdn.babylonjs.com/babylon.js"></script>
+<script src="/babylon/scenes.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+node_modules/
+.env
+.docs-private/
+cache/
+!cache/.gitkeep
+public/scenarios/
+!public/scenarios/.gitkeep
+*.mp4
+.DS_Store
