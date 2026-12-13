@@ -14,6 +14,9 @@ const REACTOR_KEY =
   process.env.REACTOR_INC_ADMIN_API_KEY || process.env.REACTOR_API_KEY || '';
 const ANTHROPIC_KEY = process.env.ANTHROPIC_API_KEY || '';
 const OPENAI_KEY = process.env.OPENAI_API_KEY || '';
+const RUNWARE_KEY = process.env.RUNWARE_API_KEY || '';
+const RUNWARE_BASE = process.env.RUNWARE_BASE || 'https://api.runware.ai/v1';
+const RUNWARE_MODEL = process.env.RUNWARE_MODEL || 'openai-gpt-5-4-mini';
 const LLM_MODEL = process.env.LLM_MODEL || '';
 
 const ROOT = __dirname;
@@ -22,7 +25,10 @@ const SCEN_DIR = path.join(ROOT, 'public', 'scenarios');
 fs.mkdirSync(CACHE_DIR, { recursive: true });
 fs.mkdirSync(SCEN_DIR, { recursive: true });
 
-const llmProvider = ANTHROPIC_KEY ? 'anthropic' : OPENAI_KEY ? 'openai' : null;
+// Direct first-party keys win when present; otherwise Runware's OpenAI-compatible
+// endpoint serves OpenAI/Claude/Gemini models on the Runware key.
+const llmProvider = ANTHROPIC_KEY ? 'anthropic' : OPENAI_KEY ? 'openai' : RUNWARE_KEY ? 'runware' : null;
+const defaultModel = LLM_MODEL || (llmProvider === 'runware' ? RUNWARE_MODEL : '');
 console.log(`[boot] reactor key: ${REACTOR_KEY ? 'present' : 'MISSING'}`);
 console.log(`[boot] llm provider: ${llmProvider || 'none (human-pick mode)'}`);
 
@@ -41,7 +47,7 @@ app.get('/api/health', (req, res) => {
     ok: true,
     reactor: !!REACTOR_KEY,
     llm: llmProvider,
-    llmModel: LLM_MODEL || null,
+    llmModel: defaultModel || null,
     time: new Date().toISOString(),
   });
 });
@@ -273,7 +279,7 @@ app.get('/api/generations/:id', async (req, res) => {
 // Body: { model?, system?, maxTokens?, parts: [{text?} | {imageBase64?, mime?}] }
 // → { text, provider, model }
 async function callLlm({ model, system, maxTokens, parts }) {
-  const useModel = model || LLM_MODEL;
+  const useModel = model || defaultModel;
   if (!useModel) throw Object.assign(new Error('no model (set LLM_MODEL or pass model)'), { code: 400 });
   if (!llmProvider) throw Object.assign(new Error('no LLM key on server — human-pick mode'), { code: 503 });
   if (!Array.isArray(parts) || !parts.length) {
@@ -312,13 +318,24 @@ async function callLlm({ model, system, maxTokens, parts }) {
     const messages = [];
     if (system) messages.push({ role: 'system', content: system });
     messages.push({ role: 'user', content });
-    const r = await fetch('https://api.openai.com/v1/chat/completions', {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${OPENAI_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: useModel, messages, max_tokens: maxTokens || 2000 }),
+    const base = llmProvider === 'runware' ? RUNWARE_BASE : 'https://api.openai.com/v1';
+    const key = llmProvider === 'runware' ? RUNWARE_KEY : OPENAI_KEY;
+    const url = `${base}/chat/completions`;
+    const headers = { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' };
+    // Newer models want max_completion_tokens, older ones max_tokens. Try both.
+    let r = await fetch(url, {
+      method: 'POST', headers,
+      body: JSON.stringify({ model: useModel, messages, max_completion_tokens: maxTokens || 2000 }),
     });
-    const body = await r.json();
-    if (!r.ok) throw Object.assign(new Error(`openai ${r.status}: ${JSON.stringify(body).slice(0, 500)}`), { code: 502 });
+    let body = await r.json();
+    if (!r.ok && /max_completion_tokens|max_tokens/.test(JSON.stringify(body))) {
+      r = await fetch(url, {
+        method: 'POST', headers,
+        body: JSON.stringify({ model: useModel, messages, max_tokens: maxTokens || 2000 }),
+      });
+      body = await r.json();
+    }
+    if (!r.ok) throw Object.assign(new Error(`${llmProvider} ${r.status}: ${JSON.stringify(body).slice(0, 500)}`), { code: 502 });
     text = (((body.choices || [])[0] || {}).message || {}).content || '';
   }
   return { text, provider: llmProvider, model: useModel };

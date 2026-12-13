@@ -26,7 +26,7 @@ async function boot() {
     if (!h.llm) {
       const n = $('#judge-note');
       n.hidden = false;
-      n.textContent = 'No LLM key on server: branch actions use templates and YOU pick the winner by clicking a branch. Add ANTHROPIC_API_KEY to .env + restart to unlock the LLM proposer, raw-freeze, and VLM judge.';
+      n.textContent = 'No LLM key on server: branch actions use templates and YOU pick the winner by clicking a branch. Add RUNWARE_API_KEY (or ANTHROPIC_/OPENAI_API_KEY) to .env + restart to unlock the LLM proposer, raw-freeze, and VLM judge.';
       $('#set-raw').checked = false;
       $('#set-raw').disabled = true;
     }

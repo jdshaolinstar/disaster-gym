@@ -18,10 +18,13 @@ node server.js
 ## Keys (`.env`, never committed)
 
 - `REACTOR_INC_ADMIN_API_KEY` — required. FastPAN2 clip generation.
-- `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` — optional. Unlocks the LLM branch
-  proposer, raw-mode caption freezing, and the VLM judge. Without one the app
-  runs in human-pick mode (you click the winning branch).
-- `LLM_MODEL` — optional. Model id for the LLM proxy (or type it in the UI).
+- `RUNWARE_API_KEY` — recommended. Serves OpenAI/Claude/etc. models through
+  Runware's OpenAI-compatible endpoint for the branch proposer, raw-mode
+  caption freezing, and the VLM judge. Direct `ANTHROPIC_API_KEY` or
+  `OPENAI_API_KEY` also work and take precedence when present. With none of
+  these the app runs in human-pick mode (you click the winning branch).
+- `LLM_MODEL` — optional. Overrides the model id (or type it in the UI).
+  Runware default: `openai-gpt-5-4-mini` (override with `RUNWARE_MODEL`).
 
 ## Flow
 
