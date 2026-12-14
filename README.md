@@ -67,7 +67,13 @@ replay is the snapped-catenary clip that scored 0.93 (episode-1797203003332, ste
 
 Caveats: the gripper path is hand-keyed from the video (8 keys), and the robot is primitive
 geometry. Recovering the keys automatically, with point tracking and monocular depth, is the
-next step. Replays are listed in `public/sim/sims.json`.
+next step. Replays are listed in `public/sim/sims.json`, and a picker in the header switches between them.
+
+There are two replays. The second is first person (`/sim/?scenario=cylinder-in-the-walkway`): the camera is the
+robot's head, matched to the clip, and two arms reach in with 3D two-bone IK, close on a red gas cylinder and lift
+it. The cylinder is a Havok rigid body that rests under gravity until both hands close, then is welded to the grip.
+It is a probe clip, not from a judged episode, and its keys are hand-placed too (6 per arm plus wrist pitch).
+Orbit 3D eases out to a wide shot and hides the corridor walls, so you see the whole robot and both hand paths.
 
 ## Run it
 
