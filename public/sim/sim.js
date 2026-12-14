@@ -31,6 +31,39 @@
       ],
       cable: { strands: 5, segs: 60, spacing: 0.065, radius: 0.016, coilPx: [745, 528], coilR: 0.6 },
       build: buildRailScene,
+      actor: catenaryActor,
+      label: 'keyed arm · Havok cable',
+      physNote: 'The cable is five Havok ropes that only the gripper touches, so what happens to it is computed physics, not copied from the video.',
+    },
+    // First person: the camera IS the robot's head; two arms reach in from the lower corners.
+    corridor: {
+      cam: { pos: [0, 0.85, 0], pitch: 0.08, yaw: 0.0, fovDeg: 65 },
+      corridor: { halfW: 1.35, height: 2.7, lineX: 0.99 },
+      object: { px: [612, 468], radius: 0.17, length: 1.0, mass: 15 },
+      // Each arm: shoulder (world, beside/behind the camera), link lengths, elbow pole, keyed palm path.
+      // pitch: wrist pitch (rad) applied to both hands; a held object turns with it.
+      arms: [
+        { name: 'left', shoulder: [-0.42, 0.95, -0.15], L1: 1.15, L2: 1.3, pole: [-1, 0.9, -0.2], keys: [
+          { f: 0,   px: [300, 480], z: 1.3,  hold: false },
+          { f: 15,  px: [452, 452], z: 1.75, hold: false },
+          { f: 30,  px: [548, 456], z: 2.0,  hold: false },
+          { f: 40,  px: [585, 440], z: 2.08, hold: true },
+          { f: 60,  px: [598, 424], z: 2.08, hold: true, pitch: -0.15 },
+          { f: 120, px: [592, 404], z: 2.0,  hold: true, pitch: -0.45 },
+        ] },
+        { name: 'right', shoulder: [0.42, 0.95, -0.15], L1: 1.15, L2: 1.3, pole: [1, 0.9, -0.2], keys: [
+          { f: 0,   px: [940, 452], z: 1.3,  hold: false },
+          { f: 15,  px: [772, 432], z: 1.75, hold: false },
+          { f: 30,  px: [750, 446], z: 2.0,  hold: false },
+          { f: 40,  px: [735, 432], z: 2.08, hold: true },
+          { f: 60,  px: [720, 422], z: 2.08, hold: true, pitch: -0.15 },
+          { f: 120, px: [706, 404], z: 2.0,  hold: true, pitch: -0.45 },
+        ] },
+      ],
+      build: buildCorridorScene,
+      actor: twoArmActor,
+      label: 'two keyed arms · Havok cylinder',
+      physNote: 'The cylinder is a Havok rigid body: it rests on the wet floor under gravity until both hands close, then it is welded to the grip and moves only as the hands move.',
     },
   };
 
@@ -120,6 +153,7 @@
     const origin = cam.position.clone();
     const dir = (px, py) => V3.TransformNormal(new V3((px - W / 2) / f, -(py - H / 2) / f, 1), inv).normalize();
     return {
+      origin,
       atY(px, py, y) { const d = dir(px, py); return origin.add(d.scale((y - origin.y) / d.y)); },
       atZ(px, py, z) { const d = dir(px, py); return origin.add(d.scale((z - origin.z) / d.z)); },
     };
@@ -312,8 +346,9 @@
   }
 
   // ---------------------------------------------------------------- keyed action
-  function makeTrack(rig, proj) {
-    const keys = rig.keys.map((k) => ({ f: k.f, hold: k.hold, p: proj.atZ(k.px[0], k.px[1], k.z), px: k.px }));
+  function makeTrack(rig, proj) { return makeTrackFrom(rig.keys, proj); }
+  function makeTrackFrom(keyDefs, proj) {
+    const keys = keyDefs.map((k) => ({ f: k.f, hold: k.hold, pitch: k.pitch || 0, p: proj.atZ(k.px[0], k.px[1], k.z), px: k.px }));
     function tipAt(f) {
       f = Math.max(0, Math.min(LAST, f));
       let i = 0;
@@ -328,7 +363,16 @@
       for (const k of keys) if (f >= k.f) h = k.hold;
       return h;
     }
-    return { keys, tipAt, holdAt };
+    function pitchAt(f) {
+      f = Math.max(0, Math.min(LAST, f));
+      let i = 0;
+      while (i < keys.length - 2 && f > keys[i + 1].f) i++;
+      const a = keys[i], b = keys[i + 1];
+      const t = Math.max(0, Math.min(1, (f - a.f) / Math.max(1e-6, b.f - a.f)));
+      const e = t * t * (3 - 2 * t);
+      return a.pitch + (b.pitch - a.pitch) * e;
+    }
+    return { keys, tipAt, holdAt, pitchAt };
   }
 
   // ---------------------------------------------------------------- cable (Havok) + bake
@@ -417,6 +461,305 @@
   }
 
 
+  // ---------------------------------------------------------------- actor: one arm + Havok cable
+  function catenaryActor(scene, rig, proj, shadows, colliders) {
+    const robot = buildRobot(scene, rig, proj, shadows);
+    const track = makeTrack(rig, proj);
+    let rec = null;
+    const tubes = [];
+    function strandPath(fr, s, tf, fr2) {
+      const out = [];
+      for (let i = 0; i < rec.nSeg; i++) {
+        const k = (s * rec.nSeg + i) * 3;
+        out.push(new V3(fr[k] + (fr2[k] - fr[k]) * tf, fr[k + 1] + (fr2[k + 1] - fr[k + 1]) * tf, fr[k + 2] + (fr2[k + 2] - fr[k + 2]) * tf));
+      }
+      return out;
+    }
+    const pathPts = [];
+    for (let f = 0; f <= LAST; f += 0.5) pathPts.push(track.tipAt(f));
+    return {
+      bakeLabel: 'simulating 5 s of cable…',
+      bake() {
+        rec = bake(scene, rig, proj, robot, track, colliders);
+        const cableM = mat(scene, 'cable-m', [0.05, 0.05, 0.06], 0.35);
+        for (let s = 0; s < rec.strands; s++) {
+          const t = BABYLON.MeshBuilder.CreateTube('cable', { path: strandPath(rec.frames[0], s, 0, rec.frames[0]), radius: rig.cable.radius, tessellation: 8, updatable: true }, scene);
+          t.material = cableM; shadows.addShadowCaster(t); t.receiveShadows = true;
+          tubes.push(t);
+        }
+        let reachWarn = 0;
+        for (let f = 0; f <= LAST; f++) if (robot.pose(track.tipAt(f), true)) reachWarn++;
+        return `${rec.strands}×${rec.nSeg} cable bodies` + (reachWarn ? ` (IK out of reach on ${reachWarn} frames)` : '');
+      },
+      keys: track.keys,
+      paths: [pathPts],
+      tips: () => [robot.tipWorld()],
+      holdAt: (f) => track.holdAt(f),
+      orbitTarget: new V3(-0.55, 0.75, 4.1),
+      orbitWide: { radius: 7.5, beta: 1.2 },
+      setFrame(f) {
+        robot.pose(track.tipAt(f), track.holdAt(f));
+        const i = Math.min(LAST - 1, Math.floor(f)), tf = f - i;
+        for (let s = 0; s < rec.strands; s++) {
+          tubes[s] = BABYLON.MeshBuilder.CreateTube(null, { path: strandPath(rec.frames[i], s, tf, rec.frames[i + 1]), radius: rig.cable.radius, instance: tubes[s] });
+        }
+      },
+      exportFrame(f) {
+        const tip = track.tipAt(f), hold = track.holdAt(f);
+        robot.pose(tip, hold);
+        return { tip: r4(tip), gripper: hold ? 'closed' : 'open', joints: robot.joints() };
+      },
+      exportMeta() { return { robot_base: r4(robot.root.position), arm: rig.arm }; },
+    };
+  }
+  const r4 = (v) => [v.x, v.y, v.z].map((n) => +n.toFixed(4));
+
+  // ---------------------------------------------------------------- scene: first-person corridor
+  function buildCorridorScene(scene, proj, rig) {
+    const C = rig.corridor;
+    const air = new BABYLON.Color3(0.1, 0.13, 0.12);
+    scene.clearColor = new BABYLON.Color4(air.r, air.g, air.b, 1);
+    scene.fogMode = BABYLON.Scene.FOGMODE_EXP2; scene.fogDensity = 0.055; scene.fogColor = air;
+    const hemi = new BABYLON.HemisphericLight('hemi', new V3(0, 1, 0), scene);
+    hemi.intensity = 0.42; hemi.diffuse = new BABYLON.Color3(0.78, 0.9, 0.85); hemi.groundColor = new BABYLON.Color3(0.16, 0.17, 0.15);
+    for (const z of [0.5, 3.5, 7, 11, 16, 22]) {
+      const pl = new BABYLON.PointLight('strip', new V3(0, C.height - 0.15, z), scene);
+      pl.diffuse = new BABYLON.Color3(0.82, 0.96, 0.9); pl.specular = new BABYLON.Color3(0.9, 1, 0.95);
+      pl.intensity = 0.55; pl.range = 9;
+    }
+    const key = new BABYLON.DirectionalLight('key', new V3(0.05, -1, 0.35), scene);
+    key.position = new V3(0, 6, -2); key.intensity = 0.28;
+    const shadows = new BABYLON.ShadowGenerator(2048, key);
+    shadows.usePercentageCloserFiltering = true; shadows.darkness = 0.45;
+
+    const L = 44, zc = L / 2 - 1;
+    const floorM = mat(scene, 'floor-m', [1, 1, 1], 0.55);
+    floorM.diffuseTexture = speckleTexture(scene, 'floor-t', [0.24, 0.24, 0.21], 9000, 0.12, 5);
+    floorM.diffuseTexture.uScale = 2; floorM.diffuseTexture.vScale = 30;
+    floorM.specularPower = 70;
+    const floor = BABYLON.MeshBuilder.CreateGround('floor', { width: C.halfW * 2, height: L }, scene);
+    floor.position.z = zc; floor.material = floorM; floor.receiveShadows = true;
+    const lineM = mat(scene, 'line-m', [0.55, 0.45, 0.14], 0.3);
+    for (const sx of [-1, 1]) {
+      const ln = BABYLON.MeshBuilder.CreateBox('line', { width: 0.08, height: 0.004, depth: L }, scene);
+      ln.position.set(sx * C.lineX, 0.002, zc); ln.material = lineM; ln.receiveShadows = true;
+    }
+    const wallM = mat(scene, 'wall-m', [0.4, 0.48, 0.45], 0.35);
+    wallM.specularPower = 24;
+    const seamM = mat(scene, 'seam-m', [0.16, 0.19, 0.18]);
+    const seam = BABYLON.MeshBuilder.CreateBox('seam', { width: 0.02, height: C.height, depth: 0.025 }, scene);
+    seam.material = seamM; seam.isVisible = false;
+    // Cutaway set: a wall (or the ceiling) hides itself whenever the camera is on its far side, so the
+    // orbit camera can look in from outside the corridor.
+    const cut = [];
+    for (const sx of [-1, 1]) {
+      const w = BABYLON.MeshBuilder.CreateBox('wall', { width: 0.06, height: C.height, depth: L }, scene);
+      w.position.set(sx * (C.halfW + 0.03), C.height / 2, zc); w.material = wallM; w.receiveShadows = true;
+      const parts = [w];
+      for (let z = -1; z < L - 1; z += 0.9) { const m = seam.createInstance('s'); m.position.set(sx * (C.halfW - 0.005), C.height / 2, z); parts.push(m); }
+      cut.push({ parts, hide: (p) => sx * p.x > C.halfW });
+    }
+    const ceil = BABYLON.MeshBuilder.CreateBox('ceil', { width: C.halfW * 2 + 0.2, height: 0.05, depth: L }, scene);
+    ceil.position.set(0, C.height + 0.025, zc); ceil.material = mat(scene, 'ceil-m', [0.3, 0.36, 0.34]);
+    cut.push({ parts: [ceil], hide: (p) => p.y > C.height });
+    const stripM = new BABYLON.StandardMaterial('strip-m', scene);
+    stripM.emissiveColor = new BABYLON.Color3(0.92, 1, 0.97); stripM.disableLighting = true;
+    const strip = BABYLON.MeshBuilder.CreateBox('strip', { width: 0.12, height: 0.03, depth: L }, scene);
+    strip.position.set(0, C.height - 0.02, zc); strip.material = stripM;
+    const end = BABYLON.MeshBuilder.CreateBox('end', { width: C.halfW * 2, height: C.height, depth: 0.1 }, scene);
+    end.position.set(0, C.height / 2, L - 1); end.material = mat(scene, 'end-m', [0.2, 0.24, 0.22]);
+    // Puddle under the cylinder, and the second cylinder far down the corridor.
+    const pud = BABYLON.MeshBuilder.CreateDisc('puddle', { radius: 0.75, tessellation: 40 }, scene);
+    pud.rotation.x = Math.PI / 2; pud.scaling.y = 1.9;
+    pud.position.copyFrom(proj.atY(rig.object.px[0], rig.object.px[1] + 30, 0.003));
+    const pm = mat(scene, 'pud-m', [0.1, 0.11, 0.1], 1); pm.specularPower = 220; pm.alpha = 0.35;
+    pud.material = pm; pud.receiveShadows = true;
+    const far = BABYLON.MeshBuilder.CreateCylinder('far', { diameter: 0.34, height: 1.0, tessellation: 24 }, scene);
+    far.rotation.z = Math.PI / 2; far.position.set(0.1, 0.17, 13);
+    far.material = mat(scene, 'far-m', [0.7, 0.05, 0.04], 0.4);
+
+    const colliders = [];
+    const fc = BABYLON.MeshBuilder.CreateBox('floorC', { width: C.halfW * 2, height: 0.2, depth: 12 }, scene);
+    fc.position.set(0, -0.1, 4); fc.isVisible = false; colliders.push(fc);
+    const cutaway = (p) => { for (const c of cut) { const v = !c.hide(p); for (const m of c.parts) m.isVisible = v; } };
+    return { shadows, colliders, cutaway };
+  }
+
+  // ---------------------------------------------------------------- actor: two first-person arms + Havok cylinder
+  function ik2(S, T, L1, L2, pole) {
+    const d = T.subtract(S);
+    let dist = d.length();
+    const reach = dist > L1 + L2 - 1e-3;
+    dist = Math.min(dist, L1 + L2 - 1e-3);
+    const dir = d.normalize();
+    const a = (L1 * L1 - L2 * L2 + dist * dist) / (2 * dist);
+    const h = Math.sqrt(Math.max(0, L1 * L1 - a * a));
+    const p = pole.subtract(dir.scale(V3.Dot(pole, dir))).normalize();
+    return { E: S.add(dir.scale(a)).add(p.scale(h)), W: S.add(dir.scale(dist)), reach };
+  }
+  function twoArmActor(scene, rig, proj, shadows, colliders) {
+    const silver = mat(scene, 'silver', [0.6, 0.63, 0.64], 0.75); silver.specularPower = 40;
+    const black = mat(scene, 'black', [0.05, 0.05, 0.06], 0.35);
+    const cyl = (n, d, m) => { const c = BABYLON.MeshBuilder.CreateCylinder(n, { diameter: d, height: 1, tessellation: 28 }, scene); c.material = m; shadows.addShadowCaster(c); c.receiveShadows = true; return c; };
+    const ball = (n, d, m) => { const b = BABYLON.MeshBuilder.CreateSphere(n, { diameter: d, segments: 16 }, scene); b.material = m; shadows.addShadowCaster(b); return b; };
+
+    // Torso + head (behind the camera, so invisible in the clip view; seen when orbiting).
+    const camPos = proj.origin;
+    const torso = BABYLON.MeshBuilder.CreateBox('torso', { width: 0.62, height: 0.75, depth: 0.32 }, scene);
+    torso.position.set(camPos.x, camPos.y - 0.42, camPos.z - 0.28); torso.material = silver; shadows.addShadowCaster(torso);
+    const head = BABYLON.MeshBuilder.CreateBox('head', { width: 0.26, height: 0.2, depth: 0.24 }, scene);
+    head.position.set(camPos.x, camPos.y + 0.02, camPos.z - 0.2); head.material = black;
+    const hips = BABYLON.MeshBuilder.CreateCylinder('hips', { diameter: 0.3, height: 0.5, tessellation: 20 }, scene);
+    hips.position.set(camPos.x, camPos.y - 1.03, camPos.z - 0.28); hips.material = black;
+
+    const arms = rig.arms.map((A) => {
+      const S = new V3(...A.shoulder);
+      const track = makeTrackFrom(A.keys, proj);
+      const upper = cyl('upper', 0.2, silver), fore = cyl('fore', 0.15, silver);
+      const bands = [0.22, 0.55, 0.85].map(() => cyl('band', 0.165, black));
+      const jS = ball('jS', 0.24, silver), jE = ball('jE', 0.2, black), jW = ball('jW', 0.14, black);
+      jS.position.copyFrom(S);
+      // Hand: palm + four two-segment fingers + thumb; local +Z = forearm direction.
+      const hand = new BABYLON.TransformNode('hand', scene);
+      hand.scaling.setAll(1.9);   // the clip's hands are about as wide as the cylinder
+      const palm = BABYLON.MeshBuilder.CreateBox('palm', { width: 0.12, height: 0.05, depth: 0.13 }, scene);
+      palm.parent = hand; palm.position.z = 0.06; palm.material = silver; shadows.addShadowCaster(palm);
+      const fingers = [];
+      for (let i = 0; i < 5; i++) {
+        const thumb = i === 4;
+        const root = new BABYLON.TransformNode('fr', scene); root.parent = hand;
+        const side = A.name === 'left' ? 1 : -1;
+        if (thumb) { root.position.set(side * 0.07, -0.01, 0.05); root.rotation.y = side * 0.9; }
+        else root.position.set(-0.045 + i * 0.03, 0, 0.125);
+        const s1 = BABYLON.MeshBuilder.CreateBox('f1', { width: 0.022, height: 0.022, depth: 0.05 }, scene);
+        s1.parent = root; s1.position.z = 0.025; s1.material = black; shadows.addShadowCaster(s1);
+        const knuckle = new BABYLON.TransformNode('fk', scene); knuckle.parent = root; knuckle.position.z = 0.05;
+        const s2 = BABYLON.MeshBuilder.CreateBox('f2', { width: 0.02, height: 0.02, depth: 0.045 }, scene);
+        s2.parent = knuckle; s2.position.z = 0.022; s2.material = black; shadows.addShadowCaster(s2);
+        fingers.push({ root, knuckle });
+      }
+      let state = null;
+      function pose(f) {
+        const T = track.tipAt(f), hold = track.holdAt(f), pitch = track.pitchAt(f);
+        const pole = new V3(...A.pole);
+        const { E, W, reach } = ik2(S, T, A.L1, A.L2, pole);
+        strut(upper, S, E); strut(fore, E, W);
+        [0.22, 0.55, 0.85].forEach((t, i) => {
+          const a = V3.Lerp(E, W, t - 0.03), b = V3.Lerp(E, W, t + 0.03); strut(bands[i], a, b);
+        });
+        jE.position.copyFrom(E); jW.position.copyFrom(W);
+        const dir = W.subtract(E).normalize();
+        // Hand points along the forearm, tipped toward the floor, then pitched by the keyed wrist pitch.
+        const aim = dir.add(new V3(0, -0.55, 0)).normalize();
+        hand.position.copyFrom(W);
+        hand.lookAt(W.add(aim), 0, pitch, 0);
+        const curl = hold ? 1.1 : 0.25;
+        for (const fg of fingers) { fg.root.rotation.x = curl * 0.6; fg.knuckle.rotation.x = curl; }
+        state = { S, E, W, hold, reach, pitch };
+        return state;
+      }
+      return { A, track, pose, get state() { return state; }, hand };
+    });
+
+    // The object: a Havok cylinder lying along Z on the floor.
+    const O = rig.object;
+    const body = BABYLON.MeshBuilder.CreateCylinder('gas', { diameter: O.radius * 2, height: O.length, tessellation: 32 }, scene);
+    const red = mat(scene, 'gas-m', [0.75, 0.04, 0.03], 0.6); red.specularPower = 50;
+    body.material = red; shadows.addShadowCaster(body); body.receiveShadows = true;
+    body.rotationQuaternion = BABYLON.Quaternion.RotationAxis(new V3(1, 0, 0), Math.PI / 2);
+    body.position.copyFrom(proj.atY(O.px[0], O.px[1], O.radius));
+    body.position.z += O.length * 0.3;
+    let rec = null;
+
+    // Weld frame: origin between the palms, X from left palm to right palm, tipped by the wrist pitch.
+    function gripFrame(L, R) {
+      const M = L.W.add(R.W).scale(0.5);
+      const X = R.W.subtract(L.W).normalize();
+      let Y = new V3(0, 1, 0); Y = Y.subtract(X.scale(V3.Dot(Y, X))).normalize();
+      const Z = V3.Cross(X, Y);
+      const q = BABYLON.Quaternion.RotationQuaternionFromAxis(X, Y, Z).multiply(BABYLON.Quaternion.RotationAxis(new V3(1, 0, 0), L.pitch));
+      return BABYLON.Matrix.Compose(new V3(1, 1, 1), q, M);
+    }
+    const paths = arms.map((a) => { const pts = []; for (let f = 0; f <= LAST; f += 0.5) pts.push(a.track.tipAt(f)); return pts; });
+
+    return {
+      bakeLabel: 'simulating the cylinder…',
+      bake() {
+        for (const c of colliders) new BABYLON.PhysicsAggregate(c, BABYLON.PhysicsShapeType.BOX, { mass: 0, friction: 0.8 }, scene);
+        const agg = new BABYLON.PhysicsAggregate(body, BABYLON.PhysicsShapeType.CYLINDER, { mass: O.mass, friction: 0.7, restitution: 0.05 }, scene);
+        const pe = scene.getPhysicsEngine();
+        const DT = 1 / 96, SUB = 96 / FPS;
+        let welded = null;
+        const both = (f) => arms.every((a) => a.track.holdAt(f));
+        function drive(f) {
+          const [L, R] = arms.map((a) => a.pose(f));
+          if (both(f)) {
+            const F = gripFrame(L, R);
+            if (!welded) {
+              welded = BABYLON.Matrix.Compose(body.scaling, body.rotationQuaternion, body.position).multiply(F.clone().invert());
+              agg.body.setMotionType(BABYLON.PhysicsMotionType.ANIMATED);
+              agg.body.setLinearVelocity(V3.Zero()); agg.body.setAngularVelocity(V3.Zero());
+              agg.body.disablePreStep = false;
+            }
+            const Wm = welded.multiply(F);
+            const sc = new V3(), q = new BABYLON.Quaternion(), t = new V3();
+            Wm.decompose(sc, q, t);
+            body.position.copyFrom(t); body.rotationQuaternion.copyFrom(q);
+            return [t, q];
+          } else if (welded) {
+            welded = null; agg.body.setMotionType(BABYLON.PhysicsMotionType.DYNAMIC); agg.body.disablePreStep = true;
+          }
+          return null;
+        }
+        for (let i = 0; i < 48; i++) { drive(0); pe._step(DT); }
+        const frames = [];
+        for (let f = 0; f <= LAST; f++) {
+          // While welded, record the grip pose itself (exact), not the solver's copy of it.
+          const wp = drive(f);
+          frames.push(wp ? [wp[0].clone(), wp[1].clone()] : [body.position.clone(), body.rotationQuaternion.clone()]);
+          if (f < LAST) for (let s = 0; s < SUB; s++) { drive(f + s / SUB); pe._step(DT); }
+        }
+        agg.dispose();
+        rec = frames;
+        let reach = 0;
+        for (let f = 0; f <= LAST; f++) for (const a of arms) if (a.pose(f).reach) reach++;
+        return `1 rigid cylinder, 2 arms` + (reach ? ` (IK out of reach on ${reach} arm-frames)` : '');
+      },
+      keys: arms.flatMap((a) => a.track.keys),
+      paths,
+      tips: () => arms.map((a) => a.state.W),
+      holdAt: (f) => arms.every((a) => a.track.holdAt(f)),
+      orbitTarget: proj.atY(O.px[0], O.px[1], 0.3).scale(0.55).add(new V3(0, 0.35, 0)),
+      orbitWide: { radius: 4.8, beta: 0.95 },
+      setFrame(f) {
+        for (const a of arms) a.pose(f);
+        const i = Math.min(LAST - 1, Math.floor(f)), tf = f - i;
+        body.position.copyFrom(V3.Lerp(rec[i][0], rec[i + 1][0], tf));
+        body.rotationQuaternion.copyFrom(BABYLON.Quaternion.Slerp(rec[i][1], rec[i + 1][1], tf));
+      },
+      exportFrame(f) {
+        const out = {};
+        for (const a of arms) {
+          const st = a.pose(f);
+          const u = st.E.subtract(st.S), v = st.W.subtract(st.E);
+          out[a.A.name] = {
+            wrist: r4(st.W), elbow: r4(st.E), gripper: st.hold ? 'closed' : 'open',
+            joints: {
+              shoulder_yaw: +Math.atan2(u.x, u.z).toFixed(4),
+              shoulder_pitch: +Math.asin(u.y / u.length()).toFixed(4),
+              elbow: +Math.acos(Math.max(-1, Math.min(1, V3.Dot(u.normalize(), v.normalize())))).toFixed(4),
+              wrist_pitch: +st.pitch.toFixed(4),
+            },
+          };
+        }
+        this.setFrame(curFrameRef.f);
+        return out;
+      },
+      exportMeta() { return { arms: rig.arms.map((A) => ({ name: A.name, shoulder: A.shoulder, L1: A.L1, L2: A.L2 })), object: O }; },
+    };
+  }
+  const curFrameRef = { f: 0 };
+
   // ---------------------------------------------------------------- main
   async function main() {
     const reg = await (await fetch('/sim/sims.json')).json();
@@ -427,8 +770,18 @@
     const rig = RIGS[cfg.rig];
     document.title = `3D replay · ${cfg.title}`;
     $('#title').textContent = cfg.title;
-    $('#score').textContent = `judge ${cfg.score.toFixed(2)} · ${cfg.episode.replace('episode-', 'ep ')} · step ${cfg.step} · lane ${cfg.lane}`;
+    $('#score').textContent = cfg.episode
+      ? `judge ${cfg.score.toFixed(2)} · ${cfg.episode.replace('episode-', 'ep ')} · step ${cfg.step} · lane ${cfg.lane}`
+      : (cfg.badge || 'probe clip');
     $('#action').textContent = cfg.action;
+    $('#simlbl').textContent = rig.label;
+    $('#wmlbl').textContent = cfg.episode ? 'PAN 2 clip · the winning branch' : 'PAN 2 clip · probe';
+    $('#physnote').textContent = rig.physNote;
+    const pick = $('#pick');
+    for (const [k, v] of Object.entries(reg)) {
+      const o = document.createElement('option'); o.value = k; o.textContent = v.title; o.selected = k === id; pick.appendChild(o);
+    }
+    pick.onchange = () => { location.search = `?scenario=${encodeURIComponent(pick.value)}`; };
 
     const video = $('#vid');
     video.src = `/cache/${cfg.clip}/output.mp4`;
@@ -443,97 +796,67 @@
     cam.fov = rig.cam.fovDeg * Math.PI / 180;
     cam.fovMode = BABYLON.Camera.FOVMODE_VERTICAL_FIXED;
     cam.minZ = 0.05; cam.maxZ = 400;
-    cam.speed = 0.15; cam.angularSensibility = 4000;
     cam.computeWorldMatrix(true);
     const proj = makeProjector(cam);
     const home = { pos: cam.position.clone(), rot: cam.rotation.clone() };
     const homeVP = cam.getViewMatrix(true).multiply(cam.getProjectionMatrix(true)).clone();
 
-    const { shadows, colliders } = rig.build(scene, proj);
-    const robot = buildRobot(scene, rig, proj, shadows);
-    const track = makeTrack(rig, proj);
+    const { shadows, colliders, cutaway } = rig.build(scene, proj, rig);
+    const actor = rig.actor(scene, rig, proj, shadows, colliders);
 
     status('loading Havok…');
     const hk = await HavokPhysics();
     scene.enablePhysics(new V3(0, -9.81, 0), new BABYLON.HavokPlugin(true, hk));
-    status('simulating 5 s of cable…');
+    status(actor.bakeLabel);
     await new Promise((r) => setTimeout(r, 30));
     const t0 = performance.now();
-    const rec = bake(scene, rig, proj, robot, track, colliders);
+    const bakeNote = actor.bake();
     const bakeMs = performance.now() - t0;
     scene.physicsEnabled = false;
 
-    // Cable tubes, rebuilt in place from the recording.
-    const cableM = mat(scene, 'cable-m', [0.05, 0.05, 0.06], 0.35);
-    const tubes = [];
-    function strandPath(fr, s, tf, fr2) {
-      const out = [];
-      for (let i = 0; i < rec.nSeg; i++) {
-        const k = (s * rec.nSeg + i) * 3;
-        out.push(new V3(
-          fr[k] + (fr2[k] - fr[k]) * tf,
-          fr[k + 1] + (fr2[k + 1] - fr[k + 1]) * tf,
-          fr[k + 2] + (fr2[k + 2] - fr[k + 2]) * tf));
-      }
-      return out;
-    }
-    for (let s = 0; s < rec.strands; s++) {
-      const path = strandPath(rec.frames[0], s, 0, rec.frames[0]);
-      const t = BABYLON.MeshBuilder.CreateTube('cable', { path, radius: rig.cable.radius, tessellation: 8, updatable: true }, scene);
-      t.material = cableM; shadows.addShadowCaster(t); t.receiveShadows = true;
-      tubes.push(t);
-    }
-
-    let reachWarn = 0;
-    for (let f = 0; f <= LAST; f++) if (robot.pose(track.tipAt(f), true)) reachWarn++;
-
-    // The command path: where the gripper goes, frame by frame. This is what a real arm would track.
+    // The command path(s): where each gripper goes, frame by frame. This is what a real arm would track.
     const glow = (name, rgb) => { const m = new BABYLON.StandardMaterial(name, scene); m.emissiveColor = new BABYLON.Color3(...rgb); m.disableLighting = true; return m; };
-    const pathPts = [];
-    for (let f = 0; f <= LAST; f += 0.5) pathPts.push(track.tipAt(f));
-    const pathTube = BABYLON.MeshBuilder.CreateTube('path', { path: pathPts, radius: 0.011, tessellation: 8 }, scene);
-    pathTube.material = glow('path-m', [0.24, 0.88, 1]);
+    const pathM = glow('path-m', [0.24, 0.88, 1]);
+    const pathTubes = actor.paths.map((pts) => { const t = BABYLON.MeshBuilder.CreateTube('path', { path: pts, radius: 0.011, tessellation: 8 }, scene); t.material = pathM; return t; });
     const keyHold = glow('key-hold', [0.95, 0.69, 0.2]), keyFree = glow('key-free', [0.45, 0.45, 0.45]);
-    const keyMeshes = track.keys.map((k) => {
+    const keyMeshes = actor.keys.map((k) => {
       const m = BABYLON.MeshBuilder.CreateSphere('key', { diameter: 0.06, segments: 8 }, scene);
       m.position.copyFrom(k.p); m.material = k.hold ? keyHold : keyFree; return m;
     });
-    const setPathVisible = (v) => { pathTube.isVisible = v; keyMeshes.forEach((m) => { m.isVisible = v; }); };
+    const setPathVisible = (v) => { pathTubes.concat(keyMeshes).forEach((m) => { m.isVisible = v; }); };
 
     // Orbit camera: starts exactly at the matched view, then circles the action.
-    const arc = new BABYLON.ArcRotateCamera('orbit', 0, 1.2, 6, new V3(-0.55, 0.75, 4.1), scene);
-    arc.fov = cam.fov; arc.minZ = 0.05; arc.maxZ = 400;
-    arc.lowerRadiusLimit = 2; arc.upperRadiusLimit = 14; arc.upperBetaLimit = 1.52; arc.wheelPrecision = 60;
+    const arc = new BABYLON.ArcRotateCamera('orbit', 0, 1.2, 6, actor.orbitTarget, scene);
+    arc.fov = Math.min(cam.fov, 0.9); arc.minZ = 0.05; arc.maxZ = 400;
+    arc.lowerRadiusLimit = 1.2; arc.upperRadiusLimit = 14; arc.upperBetaLimit = 1.52; arc.wheelPrecision = 60;
     let orbiting = false, spin = true;
     canvas.addEventListener('pointerdown', () => { spin = false; });
 
     let curF = 0;
     function setFrame(f) {
       curF = Math.max(0, Math.min(LAST, f));
-      robot.pose(track.tipAt(curF), track.holdAt(curF));
-      const i = Math.min(LAST - 1, Math.floor(curF)), tf = curF - i;
-      for (let s = 0; s < rec.strands; s++) {
-        const path = strandPath(rec.frames[i], s, tf, rec.frames[i + 1]);
-        tubes[s] = BABYLON.MeshBuilder.CreateTube(null, { path, radius: rig.cable.radius, instance: tubes[s] });
-      }
+      curFrameRef.f = curF;
+      actor.setFrame(curF);
       $('#scrub').value = curF;
-      $('#flabel').textContent = `f ${curF.toFixed(0).padStart(3)} / ${LAST} · ${(curF / FPS).toFixed(2)} s · ${track.holdAt(curF) ? 'gripping' : 'released'}`;
+      $('#flabel').textContent = `f ${curF.toFixed(0).padStart(3)} / ${LAST} · ${(curF / FPS).toFixed(2)} s · ${actor.holdAt(curF) ? 'gripping' : 'open'}`;
     }
     setFrame(0);
 
-    // Marks on the video: keyed points (amber) and the sim's actual fingertip (cyan).
+    // Marks on the video: keyed points (amber) and where the sim's grippers actually are (cyan).
     const mk = $('#marks').getContext('2d');
     function drawMarks() {
       mk.clearRect(0, 0, W, H);
       if (!$('#keys').checked) return;
       mk.lineWidth = 2;
-      for (const k of track.keys) {
+      for (const k of actor.keys) {
         mk.fillStyle = k.hold ? '#f2b134' : 'rgba(242,177,52,0.45)';
         mk.beginPath(); mk.arc(k.px[0], k.px[1], 6, 0, Math.PI * 2); mk.fill();
       }
-      const [x, y] = toPixels(homeVP, robot.tipWorld());
       mk.strokeStyle = '#3ee0ff';
-      mk.beginPath(); mk.arc(x, y, 13, 0, Math.PI * 2); mk.moveTo(x - 20, y); mk.lineTo(x + 20, y); mk.moveTo(x, y - 20); mk.lineTo(x, y + 20); mk.stroke();
+      for (const t of actor.tips()) {
+        const [x, y] = toPixels(homeVP, t);
+        mk.beginPath(); mk.arc(x, y, 13, 0, Math.PI * 2); mk.moveTo(x - 20, y); mk.lineTo(x + 20, y); mk.moveTo(x, y - 20); mk.lineTo(x, y + 20); mk.stroke();
+      }
     }
     const ov = $('#overlay').getContext('2d');
     function drawOverlay() {
@@ -568,22 +891,16 @@
     };
     $('#path').onchange = (e) => setPathVisible(e.target.checked);
 
-    // Export the keyed motion as a per-frame command stream (tip pose + joint angles + gripper).
+    // Export the keyed motion as a per-frame command stream (poses + joint angles + gripper).
     $('#export').onclick = () => {
       const frames = [];
-      for (let f = 0; f <= LAST; f++) {
-        const tip = track.tipAt(f), hold = track.holdAt(f);
-        robot.pose(tip, hold);
-        frames.push({ f, t: +(f / FPS).toFixed(4), tip: [tip.x, tip.y, tip.z].map((v) => +v.toFixed(4)), gripper: hold ? 'closed' : 'open', joints: robot.joints() });
-      }
+      for (let f = 0; f <= LAST; f++) frames.push({ f, t: +(f / FPS).toFixed(4), ...actor.exportFrame(f) });
       setFrame(curF);
-      const rp = robot.root.position;
       const out = {
-        scenario: id, clip: cfg.clip, episode: cfg.episode, step: cfg.step, lane: cfg.lane, judge: cfg.score, action: cfg.action,
+        scenario: id, clip: cfg.clip, episode: cfg.episode || null, step: cfg.step ?? null, lane: cfg.lane || null, judge: cfg.score ?? null, action: cfg.action,
         units: { length: 'm', angle: 'rad', time: 's' },
-        frame: 'world: Y up, origin on the ground below the clip camera, +Z into the scene',
-        robot_base: [rp.x, rp.y, rp.z].map((v) => +v.toFixed(4)),
-        arm: rig.arm, fps: FPS, frames,
+        frame: 'world: Y up, origin on the floor below the clip camera, +Z into the scene',
+        ...actor.exportMeta(), fps: FPS, frames,
       };
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([JSON.stringify(out, null, 1)], { type: 'application/json' }));
@@ -594,17 +911,21 @@
 
     engine.runRenderLoop(() => {
       if (!video.paused) setFrame(Math.min(LAST, video.currentTime * FPS));
-      if (orbiting && spin) arc.alpha += engine.getDeltaTime() / 1000 * 0.32;
+      if (orbiting && spin) {
+        const dt = engine.getDeltaTime() / 1000, k = Math.min(1, dt * 1.2), wide = actor.orbitWide;
+        arc.alpha += dt * 0.32;
+        if (wide) { arc.radius += (wide.radius - arc.radius) * k; arc.beta += (wide.beta - arc.beta) * k; }
+      }
+      if (cutaway) cutaway(scene.activeCamera.position);
       scene.render();
       drawMarks();
       drawOverlay();
     });
     window.addEventListener('resize', () => engine.resize());
 
-    $('#diag').textContent = ` Baked ${rec.strands}×${rec.nSeg} cable bodies × ${LAST + 1} frames in ${bakeMs.toFixed(0)} ms` +
-      (reachWarn ? ` · IK out of reach on ${reachWarn} frames.` : '.');
+    $('#diag').textContent = ` Baked ${bakeNote} × ${LAST + 1} frames in ${bakeMs.toFixed(0)} ms.`;
     status('ready');
-    window.SIM = { scene, cam, arc, robot, track, rec, setFrame, proj, rig };
+    window.SIM = { scene, cam, arc, actor, setFrame, proj, rig };
   }
 
   main().catch((e) => { console.error(e); status('error: ' + e.message); });

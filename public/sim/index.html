@@ -39,6 +39,7 @@
     <div class="tag">imagined future → Babylon + Havok · hand-keyed v1</div>
   </div>
   <div class="spacer"></div>
+  <select id="pick" class="btn ghost" title="Replay"></select>
   <span id="status">loading…</span>
   <a class="btn ghost" href="/">← gym</a>
 </header>
@@ -52,14 +53,14 @@
 
   <div class="pair">
     <div class="pane">
-      <div class="lbl"><b>World model</b> PAN 2 clip · the winning branch</div>
+      <div class="lbl"><b>World model</b> <span id="wmlbl"></span></div>
       <div class="stage">
         <video id="vid" muted playsinline preload="auto"></video>
         <canvas id="marks" width="1248" height="704"></canvas>
       </div>
     </div>
     <div class="pane">
-      <div class="lbl"><b>Simulation</b> keyed arm · Havok cable</div>
+      <div class="lbl"><b>Simulation</b> <span id="simlbl"></span></div>
       <div class="stage">
         <canvas id="render-canvas"></canvas>
         <canvas id="overlay" width="1248" height="704"></canvas>
@@ -81,9 +82,8 @@
 
   <p class="notes">
     <b>How this is made.</b> The camera is matched once to the clip's static view. The arm's gripper path is
-    hand-keyed from the video (amber dots on the left) and solved with two-link IK. The cable is a Havok
-    rope that only the gripper touches, so what happens to it is computed physics, not copied from the video.
-    The whole 5 s is pre-simulated at 96 Hz, so scrubbing is exact. The cyan line is the gripper's path: the motion the real
+    hand-keyed from the video (amber dots on the left) and solved with two-link IK. <span id="physnote"></span>
+    The whole 5 s is pre-simulated at 96 Hz, so scrubbing is exact. The cyan line is each gripper's path: the motion the real
     robot would execute. <b>Export trajectory</b> writes it as per-frame joint angles and grip state. <b>Orbit 3D</b> leaves the
     clip's camera to show that the replay is a full 3D scene, not a 2D trace.
     <span id="diag"></span>

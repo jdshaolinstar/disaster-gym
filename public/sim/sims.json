@@ -9,5 +9,12 @@
     "score": 0.927,
     "action": "Reach out with the arm, grasp the visible coiled catenary wire lying on the rails, and drag the coil clear to the right side of the track.",
     "rationale": "Wire is clearly dragged clear to the side, best progress with no visible unsafe collision."
+  },
+  "cylinder-in-the-walkway": {
+    "title": "Cylinder in the walkway (first person)",
+    "rig": "corridor",
+    "clip": "4990f795-dc47-4267-beef-3cd3ddd683ca",
+    "badge": "first person · probe clip, not from a judged episode",
+    "action": "Both arms reach in from the lower corners, close on the red gas cylinder lying in the puddle, and lift it clear of the floor."
   }
 }
