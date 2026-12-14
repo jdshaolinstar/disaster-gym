@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>3D replay — Disaster Gym</title>
+<link rel="stylesheet" href="/styles.css">
+<style>
+  main { max-width: 1600px; }
+  .brief { display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; margin-bottom: 14px; }
+  .brief h1 { margin: 0; }
+  .brief .act { color: var(--dim); font-size: 14px; max-width: 900px; }
+  .score { font: 12px/1 var(--mono); color: #15100a; background: var(--amber); padding: 5px 8px; border-radius: 5px; font-weight: 700; }
+  .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 1100px) { .pair { grid-template-columns: 1fr; } }
+  .pane { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+  .pane .lbl { font: 11px/1 var(--mono); letter-spacing: .08em; color: var(--dim); text-transform: uppercase; margin: 2px 2px 8px; display: flex; gap: 8px; }
+  .pane .lbl b { color: var(--ink); font-weight: 700; }
+  .stage { position: relative; width: 100%; aspect-ratio: 1248 / 704; background: #000; border-radius: 7px; overflow: hidden; }
+  .stage video, .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  #render-canvas { touch-action: none; outline: none; }
+  #overlay, #marks { pointer-events: none; }
+  .transport { display: flex; gap: 12px; align-items: center; margin-top: 14px; flex-wrap: wrap;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; }
+  .transport input[type=range] { accent-color: var(--amber); }
+  #scrub { flex: 1; min-width: 260px; }
+  #flabel { font: 12px/1 var(--mono); color: var(--dim); min-width: 150px; }
+  .tog { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--dim); cursor: pointer; }
+  .notes { color: var(--dim); font-size: 13px; margin-top: 14px; line-height: 1.6; }
+  .notes b { color: var(--ink); }
+  #status { font: 12px/1 var(--mono); color: var(--amber); }
+</style>
+</head>
+<body>
+<header>
+  <div class="mark"></div>
+  <div class="brandblock">
+    <div class="brand">3D REPLAY</div>
+    <div class="tag">imagined future → Babylon + Havok · hand-keyed v1</div>
+  </div>
+  <div class="spacer"></div>
+  <span id="status">loading…</span>
+  <a class="btn ghost" href="/">← gym</a>
+</header>
+
+<main>
+  <div class="brief">
+    <h1 id="title">—</h1>
+    <span class="score" id="score"></span>
+    <div class="act" id="action"></div>
+  </div>
+
+  <div class="pair">
+    <div class="pane">
+      <div class="lbl"><b>World model</b> PAN 2 clip · the winning branch</div>
+      <div class="stage">
+        <video id="vid" muted playsinline preload="auto"></video>
+        <canvas id="marks" width="1248" height="704"></canvas>
+      </div>
+    </div>
+    <div class="pane">
+      <div class="lbl"><b>Simulation</b> keyed arm · Havok cable</div>
+      <div class="stage">
+        <canvas id="render-canvas"></canvas>
+        <canvas id="overlay" width="1248" height="704"></canvas>
+      </div>
+    </div>
+  </div>
+
+  <div class="transport">
+    <button class="btn primary" id="play">▶ Play</button>
+    <input type="range" id="scrub" min="0" max="120" step="0.01" value="0">
+    <span id="flabel">f 0 / 120</span>
+    <label class="tog"><input type="checkbox" id="keys" checked> sim gripper on video</label>
+    <label class="tog"><input type="checkbox" id="ov"> video over sim</label>
+    <input type="range" id="ovop" min="0" max="1" step="0.05" value="0.5" title="overlay opacity">
+    <label class="tog"><input type="checkbox" id="orbit"> orbit 3D</label>
+    <label class="tog"><input type="checkbox" id="path" checked> robot path</label>
+    <button class="btn" id="export" title="Per-frame gripper pose, joint angles and grip state as JSON">Export trajectory</button>
+  </div>
+
+  <p class="notes">
+    <b>How this is made.</b> The camera is matched once to the clip's static view. The arm's gripper path is
+    hand-keyed from the video (amber dots on the left) and solved with two-link IK. The cable is a Havok
+    rope that only the gripper touches, so what happens to it is computed physics, not copied from the video.
+    The whole 5 s is pre-simulated at 96 Hz, so scrubbing is exact. The cyan line is the gripper's path: the motion the real
+    robot would execute. <b>Export trajectory</b> writes it as per-frame joint angles and grip state. <b>Orbit 3D</b> leaves the
+    clip's camera to show that the replay is a full 3D scene, not a 2D trace.
+    <span id="diag"></span>
+  </p>
+</main>
+
+<script src="https://cdn.babylonjs.com/babylon.js"></script>
+<script src="https://cdn.babylonjs.com/havok/HavokPhysics_umd.js"></script>
+<script src="/sim/sim.js"></script>
+</body>
+</html>

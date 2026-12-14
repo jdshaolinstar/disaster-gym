@@ -1,0 +1,13 @@
+{
+  "snapped-catenary-on-the-rails": {
+    "title": "Snapped catenary on the rails",
+    "rig": "catenary",
+    "clip": "259e7b37-3ee7-4c0c-992b-66c6f6daf046",
+    "episode": "episode-1797203003332",
+    "step": 0,
+    "lane": "B",
+    "score": 0.927,
+    "action": "Reach out with the arm, grasp the visible coiled catenary wire lying on the rails, and drag the coil clear to the right side of the track.",
+    "rationale": "Wire is clearly dragged clear to the side, best progress with no visible unsafe collision."
+  }
+}
