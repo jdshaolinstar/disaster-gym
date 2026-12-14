@@ -49,6 +49,26 @@ Everything below came from running it:
   can't beat a random pick, and our episodes say so. The natural next step is a physics
   simulator for consequences, with the world model rendering the appearance.
 
+## 3D replay
+
+`/sim/` (http://localhost:3000/sim/) takes the future the judge picked and rebuilds it in
+Babylon.js with Havok physics, side by side with the PAN 2 clip on one scrubber. The first
+replay is the snapped-catenary clip that scored 0.93 (episode-1797203003332, step 0, lane B).
+
+- The camera is matched once to the clip's static view. Overlaying the video on the sim shows
+  the alignment.
+- The arm follows the gripper's path through two-link IK. The cable is five Havok ropes that
+  only the gripper touches, so the cable's motion is computed physics, not copied from the
+  video.
+- **Orbit 3D** leaves the clip's camera to show that it is a full 3D scene. The cyan line is
+  the gripper's path, which is the motion a real robot would execute.
+- **Export trajectory** writes per-frame gripper position, joint angles and grip state as
+  JSON.
+
+Caveats: the gripper path is hand-keyed from the video (8 keys), and the robot is primitive
+geometry. Recovering the keys automatically, with point tracking and monocular depth, is the
+next step. Replays are listed in `public/sim/sims.json`.
+
 ## Run it
 
 ```bash
